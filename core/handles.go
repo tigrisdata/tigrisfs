@@ -930,7 +930,7 @@ func (inode *Inode) DumpThis(fn string, withBuffers bool, noLock bool) (children
 	}
 	dataMap["knownSize"] = inode.knownSize
 	dataMap["knownETag"] = inode.knownETag
-	dataMap["refcnt"] = inode.refcnt
+	dataMap["refcnt"] = atomic.LoadInt64(&inode.refcnt)
 	dataMap["owner"] = inode.owner
 	dataMap["ownerTerm"] = inode.ownerTerm
 	if inode.pauseWriters != 0 {
