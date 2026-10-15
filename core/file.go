@@ -1201,7 +1201,7 @@ func (inode *Inode) syncFlushPartsUpTo(part uint64) bool {
 
 func (inode *Inode) patchObjectRanges() (initiated bool) {
 	smallFile := inode.Attributes.Size <= inode.fs.flags.SinglePartMB*1024*1024
-	wantFlush := inode.fileHandles == 0 || inode.forceFlush || atomic.LoadInt32(&inode.fs.wantFree) > 0
+	wantFlush := atomic.LoadInt32(&inode.fileHandles) == 0 || inode.forceFlush || atomic.LoadInt32(&inode.fs.wantFree) > 0
 
 	if smallFile {
 		if inode.flushLimitsExceeded() || !wantFlush {
