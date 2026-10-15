@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -35,6 +36,24 @@ import (
 )
 
 var mainLog = log.GetLogger("main")
+
+// dropPrivileges changes to gid and then to uid; a zero id is left alone.
+// The group has to go first: once the process is no longer root it is not
+// allowed to change its group.
+func dropPrivileges(uid, gid int, setuid, setgid func(int) error) error {
+	var errs []error
+	if gid != 0 {
+		if err := setgid(gid); err != nil {
+			errs = append(errs, fmt.Errorf("setgid(%d): %w", gid, err))
+		}
+	}
+	if uid != 0 {
+		if err := setuid(uid); err != nil {
+			errs = append(errs, fmt.Errorf("setuid(%d): %w", uid, err))
+		}
+	}
+	return errors.Join(errs...)
+}
 
 func registerSIGINTHandler(fs *core.Goofys, mfs core.MountedFS, flags *cfg.FlagStorage) {
 	// Register for SIGINT.
@@ -173,12 +192,7 @@ func main() {
 			registerSIGINTHandler(fs, mfs, flags)
 
 			// Drop root privileges
-			if flags.Setuid != 0 {
-				mainLog.E(setuid(flags.Setuid))
-			}
-			if flags.Setgid != 0 {
-				mainLog.E(setgid(flags.Setgid))
-			}
+			mainLog.E(dropPrivileges(flags.Setuid, flags.Setgid, setuid, setgid))
 
 			// Wait for the file system to be unmounted.
 			err = mfs.Join(context.Background())
