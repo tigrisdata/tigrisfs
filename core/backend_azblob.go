@@ -216,12 +216,14 @@ func (b *AZBlob) refreshToken() (*azblob.ContainerURL, error) {
 		return b.c, nil
 	}
 
+	// Read the clock before taking b.mu to keep the critical section short.
+	now := time.Now().UTC()
 	b.mu.Lock()
 
 	if b.c == nil {
 		b.mu.Unlock()
 		return b.updateToken()
-	} else if b.tokenExpire.Before(time.Now().UTC()) {
+	} else if b.tokenExpire.Before(now) {
 		// our token totally expired, renew inline before using it
 		b.mu.Unlock()
 		b.tokenRenewGate <- 1
@@ -230,8 +232,9 @@ func (b *AZBlob) refreshToken() (*azblob.ContainerURL, error) {
 		b.mu.Lock()
 		// check again, because in the mean time maybe it's renewed
 		if b.tokenExpire.Before(time.Now().UTC()) {
+			expire := b.tokenExpire
 			b.mu.Unlock()
-			azbLog.Warn().Msgf("token expired: %v", b.tokenExpire)
+			azbLog.Warn().Msgf("token expired: %v", expire)
 			_, err := b.updateToken()
 			if err != nil {
 				azbLog.Error().Err(err).Msg("Unable to refresh token")
@@ -241,7 +244,7 @@ func (b *AZBlob) refreshToken() (*azblob.ContainerURL, error) {
 			// another concurrent goroutine renewed it for us
 			b.mu.Unlock()
 		}
-	} else if b.tokenExpire.Add(b.tokenRenewBuffer).Before(time.Now().UTC()) {
+	} else if b.tokenExpire.Add(b.tokenRenewBuffer).Before(now) {
 		b.mu.Unlock()
 		// only allow one token renew at a time
 		select {
@@ -264,9 +267,21 @@ func (b *AZBlob) refreshToken() (*azblob.ContainerURL, error) {
 			azbLog.Info().Msg("token renewal already in progress")
 		}
 	} else {
+		// Common case: the token is valid. b.mu is already held,
+		// so read b.c here instead of locking again below.
+		c := b.c
 		b.mu.Unlock()
+		return c, nil
 	}
-	return b.c, nil
+	return b.currentContainer(), nil
+}
+
+// currentContainer returns b.c. Another goroutine can replace it in
+// updateToken at any time, so it is read with b.mu held.
+func (b *AZBlob) currentContainer() *azblob.ContainerURL {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.c
 }
 
 func parseSasToken(token string) (expire time.Time) {
