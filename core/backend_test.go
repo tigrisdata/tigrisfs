@@ -24,6 +24,8 @@ type TestBackend struct {
 	ListBlobsFunc           func(param *ListBlobsInput) (*ListBlobsOutput, error)
 	HeadBlobFunc            func(param *HeadBlobInput) (*HeadBlobOutput, error)
 	PutBlobFunc             func(param *PutBlobInput) (*PutBlobOutput, error)
+	GetBlobFunc             func(param *GetBlobInput) (*GetBlobOutput, error)
+	RenameBlobFunc          func(param *RenameBlobInput) (*RenameBlobOutput, error)
 	MultipartBlobAddFunc    func(param *MultipartBlobAddInput) (*MultipartBlobAddOutput, error)
 	MultipartBlobCopyFunc   func(param *MultipartBlobCopyInput) (*MultipartBlobCopyOutput, error)
 	MultipartBlobCommitFunc func(param *MultipartBlobCommitInput) (*MultipartBlobCommitOutput, error)
@@ -40,6 +42,8 @@ func NewTestBackend(init *TestBackend) *TestBackend {
 	t.ListBlobsFunc = init.ListBlobsFunc
 	t.HeadBlobFunc = init.HeadBlobFunc
 	t.PutBlobFunc = init.PutBlobFunc
+	t.GetBlobFunc = init.GetBlobFunc
+	t.RenameBlobFunc = init.RenameBlobFunc
 	t.MultipartBlobAddFunc = init.MultipartBlobAddFunc
 	t.MultipartBlobCopyFunc = init.MultipartBlobCopyFunc
 	t.MultipartBlobCommitFunc = init.MultipartBlobCommitFunc
@@ -127,6 +131,9 @@ func (s *TestBackend) DeleteBlobs(param *DeleteBlobsInput) (*DeleteBlobsOutput, 
 func (s *TestBackend) RenameBlob(param *RenameBlobInput) (*RenameBlobOutput, error) {
 	s.lock.RLock()
 	defer s.lock.RUnlock()
+	if s.RenameBlobFunc != nil {
+		return s.RenameBlobFunc(param)
+	}
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -145,6 +152,9 @@ func (s *TestBackend) CopyBlob(param *CopyBlobInput) (*CopyBlobOutput, error) {
 func (s *TestBackend) GetBlob(param *GetBlobInput) (*GetBlobOutput, error) {
 	s.lock.RLock()
 	defer s.lock.RUnlock()
+	if s.GetBlobFunc != nil {
+		return s.GetBlobFunc(param)
+	}
 	if s.err != nil {
 		return nil, s.err
 	}

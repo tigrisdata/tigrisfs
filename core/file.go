@@ -26,6 +26,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/tigrisdata/tigrisfs/core/cfg"
 )
 
 type FileHandle struct {
@@ -389,16 +391,25 @@ func (inode *Inode) retryRead(cloud StorageBackend, key string, offset, size uin
 	// is temporarily unavailable (err would be io.EOF in that case)
 	allocated := int64(0)
 	curOffset, curSize := offset, size
-	err = ReadBackoff(inode.fs.flags, func(attempt int) error {
-		alloc, done, err := inode.sendRead(cloud, key, curOffset, curSize)
-		if err != nil && shouldRetry(err) {
-			s3Log.Warnf("Error reading %v +%v of %v (attempt %v): %v", curOffset, curSize, key, attempt, err)
-		}
-		curOffset += done
-		curSize -= done
-		allocated += alloc
-		return err
-	})
+	readFrom := func(key string) error {
+		return ReadBackoff(inode.fs.flags, func(attempt int) error {
+			alloc, done, err := inode.sendRead(cloud, key, curOffset, curSize)
+			if err != nil && shouldRetry(err) {
+				s3Log.Warnf("Error reading %v +%v of %v (attempt %v): %v", curOffset, curSize, key, attempt, err)
+			}
+			curOffset += done
+			curSize -= done
+			allocated += alloc
+			return err
+		})
+	}
+	err = readFrom(key)
+	inode.mu.Lock()
+	movedKey := inode.keyAfterRename(key, err)
+	inode.mu.Unlock()
+	if movedKey != "" {
+		err = readFrom(movedKey)
+	}
 	if allocated != int64(size) {
 		err1 := inode.fs.bufferPool.Use(int64(allocated)-int64(size), true)
 		if err1 != nil {
@@ -800,7 +811,7 @@ func (inode *Inode) sendUpload(priority int) bool {
 func (inode *Inode) finishErrorSendRenameSpecial(err error, from string, key string, oldParent *Inode, oldName string) {
 	mappedErr := mapAwsError(err)
 	if mappedErr == syscall.ENOENT || mappedErr == syscall.ERANGE {
-		s3Log.Warnf("Conflict detected (inode %v): failed to copy %v to %v: %v. File is removed remotely, dropping cache", inode.Id, from, key, err)
+		s3Log.Warnf("Conflict detected (inode %v): failed to rename %v to %v: %v. File is removed remotely, dropping cache", inode.Id, from, key, err)
 		inode.mu.Lock()
 		newParent := inode.Parent
 		oldParent := inode.oldParent
@@ -820,7 +831,7 @@ func (inode *Inode) finishErrorSendRenameSpecial(err error, from string, key str
 			oldParent.mu.Unlock()
 		}
 	} else {
-		fuseLog.Warnf("Failed to copy %v to %v (rename): %v", from, key, err)
+		fuseLog.Warnf("Failed to rename %v to %v: %v", from, key, err)
 		inode.mu.Lock()
 		inode.recordFlushError(err)
 		if inode.Parent == oldParent && inode.Name == oldName {
@@ -849,13 +860,7 @@ func (inode *Inode) finishSuccessSendRenameSpecial(from string, key string, oldP
 		// Just clear the old path
 		inode.oldParent = nil
 		inode.oldName = ""
-	} else if inode.Parent == oldParent && inode.Name == oldName {
-		// Someone renamed the inode back to the original name(!)
-		inode.oldParent = nil
-		inode.oldName = ""
-		// Delete the new key instead of the old one (?)
 	} else {
-		// Someone renamed the inode again(!)
 		inode.oldParent = newParent
 		inode.oldName = newName
 	}
@@ -907,6 +912,8 @@ func (inode *Inode) sendRenameSpecial() {
 		key += "/"
 	}
 
+	moved := renamedObject{key: key, etag: inode.knownETag, size: inode.knownSize, isDir: inode.isDir()}
+
 	inode.startRenameFlush()
 
 	go func() {
@@ -916,18 +923,49 @@ func (inode *Inode) sendRenameSpecial() {
 			Destination: key,
 		})
 		inode.fs.completeInflightChange(key)
-		if err != nil {
-			mappedErr := mapAwsError(err)
-			if mappedErr != syscall.ENOENT || !inode.isDir() {
-				inode.finishErrorSendRenameSpecial(err, from, key, oldParent, oldName)
-			} else {
-				inode.finishSuccessSendRenameSpecial(from, key, oldParent, oldName, newParent, newName)
-			}
-		} else {
+		if moved.landed(inode.fs.flags, cloud, err) {
 			inode.finishSuccessSendRenameSpecial(from, key, oldParent, oldName, newParent, newName)
+		} else {
+			inode.finishErrorSendRenameSpecial(err, from, key, oldParent, oldName)
 		}
 		inode.finishRenameFlush()
 	}()
+}
+
+type renamedObject struct {
+	key   string
+	etag  string
+	size  uint64
+	isDir bool
+}
+
+func (o renamedObject) landed(flags *cfg.FlagStorage, cloud StorageBackend, err error) bool {
+	if err == nil {
+		return true
+	}
+	if mapAwsError(err) != syscall.ENOENT {
+		return false
+	}
+	return o.isDir || o.isAtDestination(flags, cloud)
+}
+
+func (o renamedObject) isAtDestination(flags *cfg.FlagStorage, cloud StorageBackend) bool {
+	head, err := RetryHeadBlob(flags, cloud, &HeadBlobInput{Key: o.key})
+	if err != nil || head.Size != o.size {
+		return false
+	}
+	return o.etag == "" || head.ETag == nil || *head.ETag == o.etag
+}
+
+func (inode *Inode) keyAfterRename(usedKey string, err error) string {
+	if err == nil || inode.isDir() || mapAwsError(err) != syscall.ENOENT {
+		return ""
+	}
+	_, key := inode.cloud()
+	if key == usedKey {
+		return ""
+	}
+	return key
 }
 
 func (inode *Inode) sendRenameCopy() {
