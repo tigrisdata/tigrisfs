@@ -39,16 +39,21 @@ import (
 
 type SASTokenProvider func() (string, error)
 
-// pickAccountKey returns the value of the first full-permission key in keys,
-// falling back to the first key if none has full permissions. keys must not
-// be empty.
+// Prefer a usable full-permission key, otherwise use the first usable key.
 func pickAccountKey(keys []azblob.AccountKey) string {
+	var fallback string
 	for _, k := range keys {
+		if k.Value == nil || *k.Value == "" {
+			continue
+		}
 		if k.Permissions == azblob.Full {
 			return *k.Value
 		}
+		if fallback == "" {
+			fallback = *k.Value
+		}
 	}
-	return *keys[0].Value
+	return fallback
 }
 
 type AZBlobConfig struct {
@@ -382,13 +387,14 @@ func AzureBlobConfig(endpoint string, location string, storageType string) (conf
 			if key == "" {
 				var keysRes azblob.AccountListKeysResult
 				keysRes, err = client.ListKeys(context.TODO(), resourceGroup, account, "kerb")
-				if err != nil || len(*keysRes.Keys) == 0 {
+				if err == nil && keysRes.Keys != nil {
+					key = pickAccountKey(*keysRes.Keys)
+				}
+				if key == "" {
 					err = fmt.Errorf("missing key: configure via AZURE_STORAGE_KEY "+
 						"or %v/config", configDir)
 					return
 				}
-
-				key = pickAccountKey(*keysRes.Keys)
 			}
 		} else {
 			if key == "" {

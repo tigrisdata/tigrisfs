@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Azure/azure-storage-blob-go/azblob"
@@ -167,6 +168,40 @@ func BenchmarkAZBlobRefreshToken(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			az.refreshToken()
+		}
+	})
+}
+
+func TestAZBlobRefreshInsideRenewalWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		now := time.Now()
+		b := newTokenTestAZBlob(func() (string, error) {
+			if calls.Add(1) == 1 {
+				return sasToken(now.Add(time.Hour)), nil
+			}
+			return sasToken(now.Add(2 * time.Hour)), nil
+		})
+		b.tokenRenewBuffer = 15 * time.Minute
+		initial, err := b.refreshToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(40 * time.Minute)
+		if _, err := b.refreshToken(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if calls.Load() != 1 {
+			t.Fatal("refreshed before the renewal window")
+		}
+		time.Sleep(10 * time.Minute)
+		if _, err := b.refreshToken(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if calls.Load() != 2 || b.currentContainer() == initial {
+			t.Fatal("near-expiry token was not replaced in the background")
 		}
 	})
 }

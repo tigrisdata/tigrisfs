@@ -98,12 +98,26 @@ func TestPickAccountKey(t *testing.T) {
 			expected: "full1",
 		},
 		{
-			description: "corner: full key with an empty value is still chosen",
+			description: "corner: full key with an empty value is skipped",
 			keys: []azblob.AccountKey{
 				key("read1", azblob.Read),
 				key("", azblob.Full),
 			},
-			expected: "",
+			expected: "read1",
+		},
+		{
+			description: "nil full key followed by usable full key",
+			keys:        []azblob.AccountKey{{Permissions: azblob.Full}, key("full2", azblob.Full)},
+			expected:    "full2",
+		},
+		{
+			description: "all values missing",
+			keys:        []azblob.AccountKey{{Permissions: azblob.Full}, key("", azblob.Read)},
+			expected:    "",
+		},
+		{
+			description: "empty list",
+			expected:    "",
 		},
 	}
 	for _, tc := range cases {

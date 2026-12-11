@@ -1,9 +1,14 @@
 package core
 
 import (
+	"net/http"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	adl2 "github.com/Azure/azure-sdk-for-go/services/storage/datalake/2018-11-09/storagedatalake"
+	"github.com/Azure/go-autorest/autorest"
 )
 
 func TestRenewLeaseStops(t *testing.T) {
@@ -142,6 +147,68 @@ func TestRenewLeaseStops(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("renewLease did not return after the stop signal")
 			}
+		})
+	}
+}
+
+// Use the real multipart methods and an in-memory Azure transport. A virtual
+// clock lets each upload reach renewal without sleeping for 30 seconds.
+func TestADLv2MultipartStopsRenewal(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		commit, releaseFails bool
+	}{
+		{"abort", false, false},
+		{"abort with failed release", false, true},
+		{"commit followed by abort", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := &ADLv2{bucket: "test"}
+				b.client = adl2PathClient{adl2.NewWithoutDefaults("", "test", "invalid")}
+				var renewals, releases atomic.Int32
+				b.client.Sender = autorest.SenderFunc(func(req *http.Request) (*http.Response, error) {
+					code := http.StatusOK
+					switch req.Header.Get("x-ms-lease-action") {
+					case "renew":
+						renewals.Add(1)
+						if !tc.commit {
+							// Abort must cancel an in-flight renewal before releasing.
+							<-req.Context().Done()
+							return nil, req.Context().Err()
+						}
+					case "release":
+						releases.Add(1)
+						if tc.releaseFails {
+							code = http.StatusForbidden
+						}
+					}
+					return &http.Response{StatusCode: code, Header: make(http.Header), Body: http.NoBody, Request: req}, nil
+				})
+				upload, err := b.MultipartBlobBegin(&MultipartBlobBeginInput{Key: "object"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(31 * time.Second)
+				synctest.Wait()
+				if got := renewals.Load(); got != 1 {
+					t.Fatalf("renewals before finish = %d, want 1", got)
+				}
+				if tc.commit {
+					if _, err := b.MultipartBlobCommit(upload); err != nil {
+						t.Fatal(err)
+					}
+				}
+				_, err = b.MultipartBlobAbort(upload)
+				if (err != nil) != tc.releaseFails {
+					t.Fatalf("abort: %v", err)
+				}
+				time.Sleep(90 * time.Second)
+				synctest.Wait()
+				if renewals.Load() != 1 || releases.Load() != 1 {
+					t.Fatalf("after finish: renewals=%d releases=%d, want 1 each", renewals.Load(), releases.Load())
+				}
+			})
 		})
 	}
 }

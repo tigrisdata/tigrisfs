@@ -18,6 +18,8 @@ package core
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -145,8 +147,14 @@ func NilStr(v *string) string {
 
 func PMetadata(m map[string]string) map[string]*string {
 	metadata := make(map[string]*string)
-	for k, v := range m {
-		metadata[strings.ToLower(k)] = &v
+	// Prefer an exact lowercase key. For other collisions, the first
+	// spelling in lexical order wins, independent of map iteration order.
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		lower := strings.ToLower(k)
+		if lower == k || metadata[lower] == nil {
+			v := m[k]
+			metadata[lower] = &v
+		}
 	}
 	return metadata
 }

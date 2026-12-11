@@ -27,6 +27,16 @@ func TestPMetadata(t *testing.T) {
 			input:       map[string]string{"OWNER": "alice"},
 			expected:    map[string]string{"owner": "alice"},
 		},
+		{
+			description: "exact lowercase spelling wins",
+			input:       map[string]string{"Owner": "first", "owner": "canonical", "OWNER": "second"},
+			expected:    map[string]string{"owner": "canonical"},
+		},
+		{
+			description: "first lexical spelling wins without a lowercase key",
+			input:       map[string]string{"Owner": "second", "OWNER": "first"},
+			expected:    map[string]string{"owner": "first"},
+		},
 		// Negative: nothing to convert.
 		{
 			description: "negative: nil map gives an empty map",
