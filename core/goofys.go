@@ -55,8 +55,9 @@ type Goofys struct {
 
 	rootAttrs InodeAttributes
 
-	bufferPool *BufferPool
-	wantFree   int32
+	bufferPool        *BufferPool
+	wantFree          int32
+	activeBufferReads atomic.Int64 // backend reads that have reserved their buffers
 
 	shutdown   int32
 	shutdownCh chan struct{}
@@ -526,21 +527,32 @@ func (fs *Goofys) FDCloser() {
 
 // Try to reclaim some clean buffers
 func (fs *Goofys) FreeSomeCleanBuffers(origSize int64) (int64, bool) {
-	// A flush may make memory reclaimable between the scan and the wait.
+	return fs.reclaimBuffers(origSize, nil)
+}
+
+func (fs *Goofys) reclaimBuffers(origSize int64, mayExceedLimit func() bool) (int64, bool) {
+	// Register before scanning so a backend read that releases its pin
+	// during the scan knows to notify this allocator.
+	atomic.AddInt32(&fs.wantFree, 1)
+	defer atomic.AddInt32(&fs.wantFree, -1)
 	generation := fs.flushGeneration.Load()
+	hadWork := fs.inodeQueue.Size() > 0 || fs.activeBufferReads.Load() > 0
 	freed := fs.evictCleanBuffers(origSize)
-	haveDirty := fs.inodeQueue.Size() > 0
-	if freed < origSize && fs.flushGeneration.Load() != generation {
-		return freed, true // rescan even if the last dirty inode just became clean
+	if freed >= origSize || atomic.LoadInt32(&fs.shutdown) != 0 || (mayExceedLimit != nil && mayExceedLimit()) {
+		return freed, false
 	}
-	if freed < origSize && haveDirty {
+	// A flush may have finished while a backend reader still pins the
+	// newly clean bytes. That reader already has memory and can finish.
+	haveWork := fs.inodeQueue.Size() > 0 || fs.activeBufferReads.Load() > 0
+	if fs.flushGeneration.Load() != generation || (hadWork && !haveWork) {
+		return freed, true
+	}
+	if haveWork {
 		fs.bufferPool.mu.Unlock()
-		atomic.AddInt32(&fs.wantFree, 1)
 		fs.waitForFlushEvent(generation)
-		atomic.AddInt32(&fs.wantFree, -1)
 		fs.bufferPool.mu.Lock()
 	}
-	return freed, haveDirty
+	return freed, haveWork
 }
 
 // Called with the pool mutex held. Only evict buffers already eligible for reuse.
@@ -616,7 +628,7 @@ func (fs *Goofys) WakeupFlusherAndWait(wait bool) {
 func (fs *Goofys) waitForFlushEvent(generation uint64) {
 	fs.flusherMu.Lock()
 	defer fs.flusherMu.Unlock()
-	if fs.flushGeneration.Load() != generation {
+	if fs.flushGeneration.Load() != generation || atomic.LoadInt32(&fs.shutdown) != 0 {
 		return
 	}
 	if fs.flushPending == 0 {

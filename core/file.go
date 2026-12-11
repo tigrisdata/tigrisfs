@@ -244,6 +244,12 @@ func (inode *Inode) OpenCacheFD() error {
 	return nil
 }
 
+// An in-flight foreground read may become a prerequisite for a flush.
+type pendingRead struct {
+	Range
+	forFlush atomic.Bool
+}
+
 func (inode *Inode) loadFromServer(readRanges []Range, readAheadSize uint64, ignoreMemoryLimit bool) error {
 	// Add readahead & merge adjacent requests
 	readRanges = mergeRA(readRanges, readAheadSize, inode.fs.flags.ReadMergeKB*1024)
@@ -273,7 +279,15 @@ func (inode *Inode) loadFromServer(readRanges []Range, readAheadSize uint64, ign
 		key = appendChildName(key, inode.oldName)
 	}
 	for _, rr := range readRanges {
-		go inode.retryRead(cloud, key, rr.Start, rr.End-rr.Start, ignoreMemoryLimit)
+		req := &pendingRead{Range: rr}
+		req.forFlush.Store(ignoreMemoryLimit)
+		if !ignoreMemoryLimit {
+			if inode.pendingReads == nil {
+				inode.pendingReads = make(map[*pendingRead]struct{})
+			}
+			inode.pendingReads[req] = struct{}{}
+		}
+		go inode.retryRead(cloud, key, req)
 	}
 	return nil
 }
@@ -318,6 +332,20 @@ func (inode *Inode) LoadRange(offset, size uint64, readAheadSize uint64, ignoreM
 		// One of the buffers is saved as a part and then removed
 		// We must complete multipart upload to be able to read it back
 		return true, syscall.ESPIPE
+	}
+
+	if loading && ignoreMemoryLimit {
+		// An earlier reader owns these loading buffers. Let its reservation
+		// exceed the limit if this flush now depends on that same read.
+		promoted := false
+		for req := range inode.pendingReads {
+			if req.Start < offset+size && req.End > offset && !req.forFlush.Swap(true) {
+				promoted = true
+			}
+		}
+		if promoted {
+			inode.fs.WakeupFlusher()
+		}
 	}
 
 	if len(readRanges) > 0 {
@@ -369,19 +397,30 @@ func (inode *Inode) LoadRange(offset, size uint64, readAheadSize uint64, ignoreM
 	return
 }
 
-func (inode *Inode) retryRead(cloud StorageBackend, key string, offset, size uint64, ignoreMemoryLimit bool) {
-	// Maybe free some buffers first
-	err := inode.fs.bufferPool.Use(int64(size), ignoreMemoryLimit)
+func (inode *Inode) retryRead(cloud StorageBackend, key string, req *pendingRead) {
+	offset, size := req.Start, req.End-req.Start
+	pool := inode.fs.bufferPool
+	pool.mu.Lock()
+	err := pool.useUnlocked(int64(size), req.forFlush.Load, func(shortage int64) (int64, bool) {
+		return inode.fs.reclaimBuffers(shortage, req.forFlush.Load)
+	})
+	if err == nil {
+		inode.fs.activeBufferReads.Add(1)
+	}
+	pool.mu.Unlock()
+	inode.mu.Lock()
+	delete(inode.pendingReads, req)
+	if len(inode.pendingReads) == 0 {
+		inode.pendingReads = nil
+	}
 	if err != nil {
 		fuseLog.Errorf("Error reading %v +%v of %v: %v", offset, size, key, err)
-		inode.mu.Lock()
 		inode.readError = err
 		inode.buffers.RemoveLoading(offset, size)
 		inode.mu.Unlock()
 		inode.readCond.Broadcast()
 		return
 	}
-	inode.mu.Lock()
 	inode.LockRange(offset, size, false)
 	inode.mu.Unlock()
 	// We want to retry all errors and sometimes even OK states because S3 may
@@ -410,6 +449,10 @@ func (inode *Inode) retryRead(cloud StorageBackend, key string, offset, size uin
 	inode.UnlockRange(offset, size, false)
 	inode.readError = err
 	inode.mu.Unlock()
+	inode.fs.activeBufferReads.Add(-1)
+	if atomic.LoadInt32(&inode.fs.wantFree) > 0 {
+		inode.fs.WakeupFlusher()
+	}
 	if err != nil {
 		inode.readCond.Broadcast()
 	}

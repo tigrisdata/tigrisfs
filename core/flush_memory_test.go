@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"sync"
 	"testing"
@@ -15,8 +16,9 @@ import (
 // One existing object, with range reads and whole-object writes.
 type memoryPressureBackend struct {
 	TestBackend
-	mu     sync.Mutex
-	object []byte
+	mu        sync.Mutex
+	object    []byte
+	allowRead <-chan struct{}
 }
 
 func (b *memoryPressureBackend) MultipartExpire(*MultipartExpireInput) (*MultipartExpireOutput, error) {
@@ -24,6 +26,9 @@ func (b *memoryPressureBackend) MultipartExpire(*MultipartExpireInput) (*Multipa
 }
 
 func (b *memoryPressureBackend) GetBlob(p *GetBlobInput) (*GetBlobOutput, error) {
+	if b.allowRead != nil {
+		<-b.allowRead
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return &GetBlobOutput{Body: io.NopCloser(bytes.NewReader(b.object[p.Start : p.Start+p.Count]))}, nil
@@ -40,33 +45,39 @@ func (b *memoryPressureBackend) PutBlob(p *PutBlobInput) (*PutBlobOutput, error)
 	return &PutBlobOutput{}, nil
 }
 
+func newPressureFile(t *testing.T) (*memoryPressureBackend, *Inode, *FileHandle) {
+	t.Helper()
+	backend := &memoryPressureBackend{object: []byte("abcd")}
+	flags := cfg.DefaultFlags()
+	flags.MemoryLimit = 2
+	flags.UsePatch = false
+	flags.RetryInterval = time.Hour
+	flags.StatsInterval = 0
+	fs, err := newGoofys(t.Context(), "bucket", flags, func(string, *cfg.FlagStorage) (StorageBackend, error) {
+		return backend, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := fs.getInodeOrDie(fuseops.RootInodeID)
+	inode, fh, err := root.Create("file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model an existing four-byte object with no cached contents.
+	inode.mu.Lock()
+	inode.Attributes.Size, inode.knownSize = 4, 4
+	inode.SetCacheState(ST_CACHED)
+	inode.mu.Unlock()
+
+	return backend, inode, fh
+}
+
 func TestWriterMakesProgressWhenFlushNeedsMemory(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		backend := &memoryPressureBackend{object: []byte("abcd")}
-		flags := cfg.DefaultFlags()
-		flags.MemoryLimit = 2
-		flags.UsePatch = false
-		flags.RetryInterval = time.Hour
-		flags.StatsInterval = 0
-		fs, err := newGoofys(t.Context(), "bucket", flags, func(string, *cfg.FlagStorage) (StorageBackend, error) {
-			return backend, nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer fs.Shutdown()
-		root := fs.getInodeOrDie(fuseops.RootInodeID)
-		inode, fh, err := root.Create("file")
-		if err != nil {
-			t.Fatal(err)
-		}
+		backend, inode, fh := newPressureFile(t)
+		defer inode.fs.Shutdown()
 		defer fh.Release()
-		// Model an existing four-byte object with no cached contents.
-		inode.mu.Lock()
-		inode.Attributes.Size, inode.knownSize = 4, 4
-		inode.SetCacheState(ST_CACHED)
-		inode.mu.Unlock()
-
 		if err := fh.WriteFile(0, []byte("XY"), true); err != nil {
 			t.Fatal(err)
 		}
@@ -127,8 +138,108 @@ func TestMemoryWaiterSeesCoalescedFlushCompletion(t *testing.T) {
 			}
 		default:
 			// Release the goroutine on the failing implementation.
-			fs.flusherCond.Broadcast()
+			fs.WakeupFlusher()
 			t.Fatal("allocator slept through a flush completion with an evictable buffer")
+		}
+	})
+}
+
+func TestFlushCanUseReadAlreadyWaitingForMemory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		backend, inode, fh := newPressureFile(t)
+		defer inode.fs.Shutdown()
+		defer fh.Release()
+		if err := fh.WriteFile(0, []byte("XY"), true); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		// This foreground read publishes the missing suffix as loading before
+		// its reservation puts the cache under pressure and starts the flush.
+		done := make(chan error, 1)
+		go func() {
+			data, _, err := fh.ReadFile(2, 2)
+			if err == nil && string(bytes.Join(data, nil)) != "cd" {
+				err = fmt.Errorf("read %q, want cd", data)
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("flush and foreground read waited on each other")
+		}
+		if err := inode.SyncFile(); err != nil {
+			t.Fatal(err)
+		}
+		backend.mu.Lock()
+		defer backend.mu.Unlock()
+		if got := string(backend.object); got != "XYcd" {
+			t.Fatalf("stored object = %q, want XYcd", got)
+		}
+	})
+}
+
+func TestShutdownReleasesMemoryWaiter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs := &Goofys{flags: cfg.DefaultFlags(), shutdownCh: make(chan struct{})}
+		fs.flusherCond = sync.NewCond(&fs.flusherMu)
+		fs.bufferPool = &BufferPool{cur: 1, max: 1, FreeSomeCleanBuffers: fs.FreeSomeCleanBuffers}
+		dirty := fs.inodeQueue.Add(1)
+		done := make(chan error, 1)
+		go func() { done <- fs.bufferPool.Use(1, false) }()
+		synctest.Wait()
+		fs.Shutdown()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err == nil || fs.bufferPool.cur != 1 {
+				t.Fatalf("shutdown reservation: err=%v, pool usage=%d", err, fs.bufferPool.cur)
+			}
+		default:
+			fs.inodeQueue.Delete(dirty)
+			fs.WakeupFlusher()
+			t.Fatal("allocator went back to sleep after shutdown")
+		}
+	})
+}
+
+func TestAllocationWaitsForReservedReadToUnpin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		backend, inode, fh := newPressureFile(t)
+		defer inode.fs.Shutdown()
+		defer fh.Release()
+		allowRead := make(chan struct{})
+		backend.allowRead = allowRead
+
+		// A read-ahead request owns the entire budget. There are no dirty
+		// inodes, but this already-admitted read can still release its pin.
+		inode.mu.Lock()
+		err := inode.loadFromServer([]Range{{Start: 2, End: 4}}, 0, false)
+		inode.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		reserved := make(chan error, 1)
+		go func() { reserved <- inode.fs.bufferPool.Use(1, false) }()
+		synctest.Wait()
+		select {
+		case err := <-reserved:
+			close(allowRead)
+			t.Fatalf("reservation returned before the backend read finished: %v", err)
+		default:
+		}
+		close(allowRead)
+		select {
+		case err := <-reserved:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("allocator missed the read releasing its pin")
 		}
 	})
 }

@@ -112,6 +112,7 @@ type Inode struct {
 	CacheState     int32
 	dirtyQueueId   uint64
 	buffers        BufferList
+	pendingReads   map[*pendingRead]struct{} // guarded by mu, until memory is reserved
 	readRanges     []ReadRange
 	DiskFDQueueID  uint64
 	DiskCacheFD    *os.File
