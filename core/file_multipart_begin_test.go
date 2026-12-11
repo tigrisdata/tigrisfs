@@ -55,9 +55,10 @@ func waitFlushers(t testing.TB, fs *Goofys) {
 
 // TestBeginMultipartUploadMetadata starts a multipart upload the way
 // TryFlush does: with inode.mu held, and unlocked right after. Before the
-// fix, the flush goroutine read userMetadata and wrote userMetadataDirty
-// after that unlock, without the lock, so a SetXattr at the same time was
-// a data race (run with -race), and its change could be lost.
+// fix, the flush goroutine attached the metadata to the request only after
+// MultipartBlobBegin had returned, so the backend never received it. It
+// also marked a SetXattr made during that call as sent, although the
+// request did not contain it.
 func TestBeginMultipartUploadMetadata(t *testing.T) {
 	const (
 		changeNone        = iota

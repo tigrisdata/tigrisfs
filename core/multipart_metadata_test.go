@@ -79,10 +79,11 @@ func newMetadataRecordingS3(t *testing.T) (*httptest.Server, func() []s3Request)
 	}
 }
 
-// TestUploadSendsUserMetadata writes a new file, sets an extended attribute
-// on it before its first flush and flushes it, through the real file system
-// and the real S3 backend, against a fake S3 server. The attribute is user
-// metadata of the object, so some upload request has to carry it.
+// TestUploadSendsUserMetadata creates a file, sets an extended attribute on
+// it, writes it and flushes it, through the real file system and the real S3
+// backend, against a fake S3 server. The attribute is user metadata of the
+// object and is set before any data is written, so the request that uploads
+// the object has to carry it.
 //
 // A file above SinglePartMB is flushed with a multipart upload, which can
 // only take its metadata in CreateMultipartUpload.
@@ -124,6 +125,11 @@ func TestUploadSendsUserMetadata(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// Set the attribute before any data is written, so it is pending
+			// whenever the flusher starts the upload.
+			if err := inode.SetXattr("user.color", []byte("blue"), 0); err != nil {
+				t.Fatal(err)
+			}
 			chunk := make([]byte, MiB)
 			for i := range chunk {
 				chunk[i] = byte(i)
@@ -133,23 +139,22 @@ func TestUploadSendsUserMetadata(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := inode.SetXattr("user.color", []byte("blue"), 0); err != nil {
-				t.Fatal(err)
-			}
 			fh.Release()
 			if err := inode.SyncFile(); err != nil {
 				t.Fatalf("SyncFile: %v", err)
 			}
 
+			// The upload request itself has to carry the attribute. A later
+			// request that adds it, such as a metadata copy, does not count.
 			var seen []string
-			uploads, withMetadata := 0, 0
+			uploads, uploadsWithMetadata := 0, 0
 			for _, r := range recorded() {
 				seen = append(seen, fmt.Sprintf("%s%v", r.what, r.meta))
 				if r.what == tc.expectedUpload {
 					uploads++
-				}
-				if r.meta["color"] == "blue" {
-					withMetadata++
+					if r.meta["color"] == "blue" {
+						uploadsWithMetadata++
+					}
 				}
 			}
 			if uploads == 0 {
@@ -159,9 +164,10 @@ func TestUploadSendsUserMetadata(t *testing.T) {
 			inode.mu.Lock()
 			dirty := inode.userMetadataDirty
 			inode.mu.Unlock()
-			if withMetadata == 0 {
-				t.Errorf("no request carried x-amz-meta-color, so the attribute never reached the server; "+
-					"userMetadataDirty = %d (0 means nothing is left to send); requests: %v", dirty, seen)
+			if uploadsWithMetadata != uploads {
+				t.Errorf("%d of %d %s requests carried x-amz-meta-color; "+
+					"userMetadataDirty = %d (0 means nothing is left to send); requests: %v",
+					uploadsWithMetadata, uploads, tc.expectedUpload, dirty, seen)
 			}
 		})
 	}
