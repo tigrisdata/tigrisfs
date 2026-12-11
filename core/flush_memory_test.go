@@ -20,6 +20,7 @@ type memoryPressureBackend struct {
 	mu        sync.Mutex
 	object    []byte
 	allowRead <-chan struct{}
+	reads     int
 }
 
 func (b *memoryPressureBackend) MultipartExpire(*MultipartExpireInput) (*MultipartExpireOutput, error) {
@@ -32,6 +33,7 @@ func (b *memoryPressureBackend) GetBlob(p *GetBlobInput) (*GetBlobOutput, error)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.reads++
 	return &GetBlobOutput{Body: io.NopCloser(bytes.NewReader(b.object[p.Start : p.Start+p.Count]))}, nil
 }
 
@@ -177,6 +179,9 @@ func TestFlushCanUseReadAlreadyWaitingForMemory(t *testing.T) {
 		}
 		backend.mu.Lock()
 		defer backend.mu.Unlock()
+		if backend.reads != 1 {
+			t.Fatalf("shared suffix fetched %d times, want 1", backend.reads)
+		}
 		if got := string(backend.object); got != "XYcd" {
 			t.Fatalf("stored object = %q, want XYcd", got)
 		}
