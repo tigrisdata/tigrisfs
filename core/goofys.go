@@ -55,8 +55,10 @@ type Goofys struct {
 
 	rootAttrs InodeAttributes
 
-	bufferPool *BufferPool
-	wantFree   int32
+	bufferPool        *BufferPool
+	wantFree          int32
+	reclaimers        atomic.Int32 // allocators scanning or waiting for reclaimable buffers
+	activeBufferReads atomic.Int64 // backend reads that have reserved their buffers
 
 	shutdown   int32
 	shutdownCh chan struct{}
@@ -65,9 +67,10 @@ type Goofys struct {
 	// from per-inode locks). Should be always taken after any inode locks.
 	mu sync.RWMutex
 
-	flusherMu    sync.Mutex
-	flusherCond  *sync.Cond
-	flushPending int32
+	flusherMu       sync.Mutex
+	flusherCond     *sync.Cond
+	flushPending    int32
+	flushGeneration atomic.Uint64 // advances on events, not on requests from waiting allocators
 
 	// The next inode ID to hand out. We assume that this will never overflow,
 	// since even if we were handing out inode IDs at 4 GHz, it would still take
@@ -359,9 +362,8 @@ func newGoofys(ctx context.Context, bucket string, flags *cfg.FlagStorage,
 	}
 
 	fs.bufferPool = NewBufferPool(int64(flags.MemoryLimit), uint64(flags.GCInterval))
-	fs.bufferPool.FreeSomeCleanBuffers = func(size int64) (int64, bool) {
-		return fs.FreeSomeCleanBuffers(size)
-	}
+	fs.bufferPool.evictCleanBuffers = fs.evictCleanBuffers
+	fs.bufferPool.FreeSomeCleanBuffers = fs.FreeSomeCleanBuffers
 
 	fs.nextInodeID = fuseops.RootInodeID + 1
 	fs.inodes = make(map[fuseops.InodeID]*Inode)
@@ -526,6 +528,40 @@ func (fs *Goofys) FDCloser() {
 
 // Try to reclaim some clean buffers
 func (fs *Goofys) FreeSomeCleanBuffers(origSize int64) (int64, bool) {
+	return fs.reclaimBuffers(origSize, nil)
+}
+
+func (fs *Goofys) reclaimBuffers(origSize int64, mayExceedLimit func() bool) (int64, bool) {
+	// Register before scanning so a backend read that releases its pin
+	// during the scan knows to notify this allocator.
+	fs.reclaimers.Add(1)
+	defer fs.reclaimers.Add(-1)
+	generation := fs.flushGeneration.Load()
+	hadWork := fs.inodeQueue.Size() > 0 || fs.activeBufferReads.Load() > 0
+	freed := fs.evictCleanBuffers(origSize)
+	if freed >= origSize || atomic.LoadInt32(&fs.shutdown) != 0 || (mayExceedLimit != nil && mayExceedLimit()) {
+		return freed, false
+	}
+	// A flush may have finished while a backend reader still pins the
+	// newly clean bytes. That reader already has memory and can finish.
+	haveWork := fs.inodeQueue.Size() > 0 || fs.activeBufferReads.Load() > 0
+	if fs.flushGeneration.Load() != generation || (hadWork && !haveWork) {
+		return freed, true
+	}
+	if haveWork {
+		// Let the flusher touch an open, partially written part only after
+		// eviction failed to satisfy the reservation.
+		atomic.AddInt32(&fs.wantFree, 1)
+		fs.bufferPool.mu.Unlock()
+		fs.waitForFlushEvent(generation)
+		atomic.AddInt32(&fs.wantFree, -1)
+		fs.bufferPool.mu.Lock()
+	}
+	return freed, haveWork
+}
+
+// Called with the pool mutex held. Only evict buffers already eligible for reuse.
+func (fs *Goofys) evictCleanBuffers(origSize int64) int64 {
 	freed := int64(0)
 	// Free at least 5 MB
 	size := origSize
@@ -557,15 +593,7 @@ func (fs *Goofys) FreeSomeCleanBuffers(origSize int64) (int64, bool) {
 			break
 		}
 	}
-	haveDirty := fs.inodeQueue.Size() > 0
-	if freed < origSize && haveDirty {
-		fs.bufferPool.mu.Unlock()
-		atomic.AddInt32(&fs.wantFree, 1)
-		fs.WakeupFlusherAndWait(true)
-		atomic.AddInt32(&fs.wantFree, -1)
-		fs.bufferPool.mu.Lock()
-	}
-	return freed, haveDirty
+	return freed
 }
 
 // FIXME: Implement disk cache size limit, add another btree.Map-based
@@ -595,20 +623,37 @@ func (fs *Goofys) tryEvictToDisk(inode *Inode, buf *FileBuffer, toFs *int) {
 }
 
 func (fs *Goofys) WakeupFlusherAndWait(wait bool) {
+	if wait {
+		fs.waitForFlushEvent(fs.flushGeneration.Load())
+	} else {
+		fs.WakeupFlusher()
+	}
+}
+
+func (fs *Goofys) waitForFlushEvent(generation uint64) {
 	fs.flusherMu.Lock()
+	defer fs.flusherMu.Unlock()
+	if fs.flushGeneration.Load() != generation || atomic.LoadInt32(&fs.shutdown) != 0 {
+		return
+	}
 	if fs.flushPending == 0 {
 		fs.flushPending = 1
 		fs.flusherCond.Broadcast()
 	}
-	if wait {
-		// Wait for any result
+	// Other allocators may request a flush, but that alone does not
+	// make any buffers evictable.
+	for fs.flushGeneration.Load() == generation {
 		fs.flusherCond.Wait()
 	}
-	fs.flusherMu.Unlock()
 }
 
 func (fs *Goofys) WakeupFlusher() {
-	fs.WakeupFlusherAndWait(false)
+	fs.flusherMu.Lock()
+	fs.flushGeneration.Add(1)
+	fs.flushPending = 1
+	// Coalesce flusher work, but notify waiters on every state change.
+	fs.flusherCond.Broadcast()
+	fs.flusherMu.Unlock()
 }
 
 func (fs *Goofys) ScheduleRetryFlush() {
