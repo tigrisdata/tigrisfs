@@ -68,6 +68,21 @@ func NewGoofysFuse(fs *Goofys) *GoofysFuse {
 	return fsint
 }
 
+// getInodeOrNil finds the inode for an inode number from the kernel. It
+// returns nil when TigrisFS no longer tracks the inode. The kernel can send
+// requests for an inode number until it sends FORGET, but TigrisFS can drop the
+// inode earlier: EvictEntry removes expired inodes that the kernel still
+// references. Callers fail such a request with ESTALE, as they do for a dead
+// inode.
+//
+// LOCKS_EXCLUDED(fs.mu)
+func (fs *GoofysFuse) getInodeOrNil(id fuseops.InodeID) (inode *Inode) {
+	fs.mu.RLock()
+	inode = fs.inodes[id]
+	fs.mu.RUnlock()
+	return
+}
+
 func (fs *GoofysFuse) StatFS(
 	ctx context.Context,
 	op *fuseops.StatFSOp,
@@ -94,7 +109,10 @@ func (fs *GoofysFuse) GetInodeAttributes(
 ) (err error) {
 	atomic.AddInt64(&fs.stats.metadataReads, 1)
 
-	inode := fs.getInodeOrDie(op.Inode)
+	inode := fs.getInodeOrNil(op.Inode)
+	if inode == nil {
+		return syscall.ESTALE
+	}
 
 	if atomic.LoadInt32(&inode.CacheState) == ST_DEAD {
 		// Stale inode
@@ -116,7 +134,10 @@ func (fs *GoofysFuse) GetXattr(ctx context.Context,
 		return syscall.ENOSYS
 	}
 
-	inode := fs.getInodeOrDie(op.Inode)
+	inode := fs.getInodeOrNil(op.Inode)
+	if inode == nil {
+		return syscall.ESTALE
+	}
 
 	atomic.AddInt64(&fs.stats.metadataReads, 1)
 
@@ -150,7 +171,10 @@ func (fs *GoofysFuse) ListXattr(ctx context.Context,
 		return syscall.ENOSYS
 	}
 
-	inode := fs.getInodeOrDie(op.Inode)
+	inode := fs.getInodeOrNil(op.Inode)
+	if inode == nil {
+		return syscall.ESTALE
+	}
 
 	atomic.AddInt64(&fs.stats.metadataReads, 1)
 
@@ -191,7 +215,10 @@ func (fs *GoofysFuse) RemoveXattr(ctx context.Context,
 		return syscall.ENOSYS
 	}
 
-	inode := fs.getInodeOrDie(op.Inode)
+	inode := fs.getInodeOrNil(op.Inode)
+	if inode == nil {
+		return syscall.ESTALE
+	}
 
 	atomic.AddInt64(&fs.stats.metadataWrites, 1)
 
@@ -211,7 +238,10 @@ func (fs *GoofysFuse) SetXattr(ctx context.Context,
 		return syscall.ENOSYS
 	}
 
-	inode := fs.getInodeOrDie(op.Inode)
+	inode := fs.getInodeOrNil(op.Inode)
+	if inode == nil {
+		return syscall.ESTALE
+	}
 
 	atomic.AddInt64(&fs.stats.metadataWrites, 1)
 
@@ -232,7 +262,10 @@ func (fs *GoofysFuse) SetXattr(ctx context.Context,
 func (fs *GoofysFuse) CreateSymlink(ctx context.Context,
 	op *fuseops.CreateSymlinkOp,
 ) (err error) {
-	parent := fs.getInodeOrDie(op.Parent)
+	parent := fs.getInodeOrNil(op.Parent)
+	if parent == nil {
+		return syscall.ESTALE
+	}
 
 	atomic.AddInt64(&fs.stats.metadataWrites, 1)
 
@@ -256,7 +289,10 @@ func (fs *GoofysFuse) CreateSymlink(ctx context.Context,
 func (fs *GoofysFuse) ReadSymlink(ctx context.Context,
 	op *fuseops.ReadSymlinkOp,
 ) (err error) {
-	inode := fs.getInodeOrDie(op.Inode)
+	inode := fs.getInodeOrNil(op.Inode)
+	if inode == nil {
+		return syscall.ESTALE
+	}
 
 	atomic.AddInt64(&fs.stats.metadataReads, 1)
 
@@ -278,7 +314,10 @@ func (fs *GoofysFuse) LookUpInode(
 
 	defer func() { fuseLog.Debugf("<-- LookUpInode %v %v %v", op.Parent, op.Name, err) }()
 
-	parent := fs.getInodeOrDie(op.Parent)
+	parent := fs.getInodeOrNil(op.Parent)
+	if parent == nil {
+		return syscall.ESTALE
+	}
 
 	inode, err := parent.LookUpCached(op.Name)
 	if err != nil {
@@ -301,9 +340,7 @@ func (fs *GoofysFuse) ForgetInode(
 ) (err error) {
 	atomic.AddInt64(&fs.stats.metadataReads, 1)
 
-	fs.mu.RLock()
-	inode := fs.inodes[op.Inode]
-	fs.mu.RUnlock()
+	inode := fs.getInodeOrNil(op.Inode)
 
 	// Forget requests are allowed for expired inodes which were dropped from memory
 	if inode != nil {
@@ -321,7 +358,10 @@ func (fs *GoofysFuse) OpenDir(
 ) (err error) {
 	atomic.AddInt64(&fs.stats.noops, 1)
 
-	in := fs.getInodeOrDie(op.Inode)
+	in := fs.getInodeOrNil(op.Inode)
+	if in == nil {
+		return syscall.ESTALE
+	}
 	if atomic.LoadInt32(&in.CacheState) == ST_DEAD {
 		// Stale inode
 		return syscall.ESTALE
@@ -456,7 +496,10 @@ func (fs *GoofysFuse) OpenFile(
 	ctx context.Context,
 	op *fuseops.OpenFileOp,
 ) (err error) {
-	in := fs.getInodeOrDie(op.Inode)
+	in := fs.getInodeOrNil(op.Inode)
+	if in == nil {
+		return syscall.ESTALE
+	}
 
 	atomic.AddInt64(&fs.stats.noops, 1)
 
@@ -508,7 +551,10 @@ func (fs *GoofysFuse) SyncFile(
 	atomic.AddInt64(&fs.stats.metadataWrites, 1)
 
 	if !fs.flags.IgnoreFsync {
-		in := fs.getInodeOrDie(op.Inode)
+		in := fs.getInodeOrNil(op.Inode)
+		if in == nil {
+			return syscall.ESTALE
+		}
 
 		if in.Id == fuseops.RootInodeID {
 			fs.SyncTree(nil)
@@ -574,7 +620,10 @@ func (fs *GoofysFuse) CreateFile(
 ) (err error) {
 	atomic.AddInt64(&fs.stats.metadataWrites, 1)
 
-	parent := fs.getInodeOrDie(op.Parent)
+	parent := fs.getInodeOrNil(op.Parent)
+	if parent == nil {
+		return syscall.ESTALE
+	}
 
 	if atomic.LoadInt32(&parent.CacheState) == ST_DEAD {
 		// Stale inode
@@ -616,7 +665,10 @@ func (fs *GoofysFuse) MkNode(
 		return syscall.ENOTSUP
 	}
 
-	parent := fs.getInodeOrDie(op.Parent)
+	parent := fs.getInodeOrNil(op.Parent)
+	if parent == nil {
+		return syscall.ESTALE
+	}
 
 	if atomic.LoadInt32(&parent.CacheState) == ST_DEAD {
 		// Stale inode
@@ -662,7 +714,10 @@ func (fs *GoofysFuse) MkDir(
 ) (err error) {
 	atomic.AddInt64(&fs.stats.metadataWrites, 1)
 
-	parent := fs.getInodeOrDie(op.Parent)
+	parent := fs.getInodeOrNil(op.Parent)
+	if parent == nil {
+		return syscall.ESTALE
+	}
 
 	if atomic.LoadInt32(&parent.CacheState) == ST_DEAD {
 		// Stale inode
@@ -697,7 +752,10 @@ func (fs *GoofysFuse) RmDir(
 ) (err error) {
 	atomic.AddInt64(&fs.stats.metadataWrites, 1)
 
-	parent := fs.getInodeOrDie(op.Parent)
+	parent := fs.getInodeOrNil(op.Parent)
+	if parent == nil {
+		return syscall.ESTALE
+	}
 
 	if atomic.LoadInt32(&parent.CacheState) == ST_DEAD {
 		// Stale inode
@@ -716,7 +774,10 @@ func (fs *GoofysFuse) SetInodeAttributes(
 ) (err error) {
 	atomic.AddInt64(&fs.stats.metadataWrites, 1)
 
-	inode := fs.getInodeOrDie(op.Inode)
+	inode := fs.getInodeOrNil(op.Inode)
+	if inode == nil {
+		return syscall.ESTALE
+	}
 
 	if atomic.LoadInt32(&inode.CacheState) == ST_DEAD {
 		// Stale inode
@@ -766,7 +827,10 @@ func (fs *GoofysFuse) Unlink(
 ) (err error) {
 	atomic.AddInt64(&fs.stats.metadataWrites, 1)
 
-	parent := fs.getInodeOrDie(op.Parent)
+	parent := fs.getInodeOrNil(op.Parent)
+	if parent == nil {
+		return syscall.ESTALE
+	}
 
 	if atomic.LoadInt32(&parent.CacheState) == ST_DEAD {
 		// Stale inode
@@ -786,8 +850,11 @@ func (fs *GoofysFuse) Rename(
 ) (err error) {
 	atomic.AddInt64(&fs.stats.metadataWrites, 1)
 
-	parent := fs.getInodeOrDie(op.OldParent)
-	newParent := fs.getInodeOrDie(op.NewParent)
+	parent := fs.getInodeOrNil(op.OldParent)
+	newParent := fs.getInodeOrNil(op.NewParent)
+	if parent == nil || newParent == nil {
+		return syscall.ESTALE
+	}
 
 	if atomic.LoadInt32(&parent.CacheState) == ST_DEAD ||
 		atomic.LoadInt32(&newParent.CacheState) == ST_DEAD {
@@ -815,7 +882,10 @@ func (fs *GoofysFuse) Fallocate(
 ) (err error) {
 	atomic.AddInt64(&fs.stats.metadataWrites, 1)
 
-	inode := fs.getInodeOrDie(op.Inode)
+	inode := fs.getInodeOrNil(op.Inode)
+	if inode == nil {
+		return syscall.ESTALE
+	}
 
 	if atomic.LoadInt32(&inode.CacheState) == ST_DEAD {
 		// Stale inode
