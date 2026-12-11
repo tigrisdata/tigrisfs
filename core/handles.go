@@ -124,8 +124,10 @@ type Inode struct {
 	// renamed from: parent, name
 	oldParent *Inode
 	oldName   string
+	oldObject objectIdentity
 	// is already being renamed to the current name
-	renamingTo bool
+	renamingTo  bool
+	renameTried []renameTarget
 
 	// multipart upload state
 	mpu *MultipartBlobCommitInput
@@ -631,6 +633,16 @@ func (inode *Inode) fillXattr() (err error) {
 	inode.mu.Unlock()
 	resp, err := RetryHeadBlob(inode.fs.flags, cloud, &HeadBlobInput{Key: key})
 	inode.mu.Lock()
+	if fallback := inode.fallbackAfterRename(key, err); len(fallback.keys) > 0 {
+		inode.mu.Unlock()
+		movedKey, head, findErr := fallback.find(inode.fs.flags, cloud)
+		inode.mu.Lock()
+		if findErr != nil {
+			err = findErr
+		} else if movedKey != "" {
+			resp, err = head, nil
+		}
+	}
 	if err != nil {
 		err = mapAwsError(err)
 		if err == syscall.ENOENT {
