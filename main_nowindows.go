@@ -22,14 +22,13 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
-	"os/signal"
+	"os/exec"
 	"strings"
-	"sync"
 	"syscall"
 
 	"github.com/kardianos/osext"
-	daemon "github.com/sevlyar/go-daemon"
 	"github.com/tigrisdata/tigrisfs/core"
 	"github.com/tigrisdata/tigrisfs/core/cfg"
 )
@@ -40,88 +39,66 @@ func isSigUsr1(s os.Signal) bool {
 	return s == syscall.SIGUSR1
 }
 
-func kill(pid int, s os.Signal) (err error) {
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return err
-	}
-
-	defer func() { mainLog.E(p.Release()) }()
-
-	err = p.Signal(s)
-	if err != nil {
-		return err
-	}
-	return
-}
-
 const canDaemonize = true
 
+const daemonChildEnv = "TIGRISFS_DAEMON_CHILD"
+
 type Daemonizer struct {
-	result os.Signal
-	wg     sync.WaitGroup
+	ready *os.File
 }
 
 func NewDaemonizer() *Daemonizer {
-	p := &Daemonizer{}
-
-	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, syscall.SIGUSR1, syscall.SIGUSR2)
-
-	p.wg.Add(1)
-	go func() {
-		p.result = <-signalChan
-		p.wg.Done()
-	}()
-
-	return p
+	return &Daemonizer{}
 }
 
 func (p *Daemonizer) Daemonize(logFile string) error {
+	if os.Getenv(daemonChildEnv) == "1" {
+		// ExtraFiles starts at descriptor 3. Keep it out of later execs.
+		syscall.CloseOnExec(3)
+		p.ready = os.NewFile(3, "daemon readiness")
+		return os.Unsetenv(daemonChildEnv)
+	}
+
 	messageArg0()
-
-	ctx := new(daemon.Context)
-	if logFile == "stderr" || logFile == "/dev/stderr" {
-		ctx.LogFileName = "/dev/stderr"
-	}
-
-	child, err := ctx.Reborn()
+	reader, writer, err := os.Pipe()
 	if err != nil {
-		panic(fmt.Sprintf("unable to daemonize: %v", err))
+		return err
+	}
+	defer func() { mainLog.E(reader.Close()) }()
+
+	cmd := exec.Command(os.Args[0], os.Args[1:]...)
+	cmd.Env = append(os.Environ(), daemonChildEnv+"=1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.ExtraFiles = []*os.File{writer}
+	if logFile == "stderr" || logFile == "/dev/stderr" {
+		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	}
+	err = cmd.Start()
+	mainLog.E(writer.Close())
+	if err != nil {
+		return err
 	}
 
-	if child != nil {
-		// attempt to wait for child to notify parent
-		if p.Wait() {
-			os.Exit(0)
-		} else {
-			return syscall.EINVAL
-		}
-	} else {
-		p.Cancel()
-		mainLog.E(ctx.Release())
+	var status [1]byte
+	_, err = io.ReadFull(reader, status[:])
+	if err != nil {
+		return fmt.Errorf("reading daemon startup status: %w", err)
 	}
-
-	return nil
+	if status[0] == 1 {
+		os.Exit(0)
+	}
+	return fmt.Errorf("daemon startup failed")
 }
 
-func (p *Daemonizer) Cancel() {
-	// kill our own waiting goroutine
-	mainLog.E(kill(os.Getpid(), syscall.SIGUSR1))
-	p.wg.Wait()
-}
-
-func (p *Daemonizer) Wait() bool {
-	p.wg.Wait()
-	return p.result == syscall.SIGUSR1
-}
-
+// The inherited pipe remains writable after the child gives up root.
 func (p *Daemonizer) NotifySuccess(success bool) {
-	sig := syscall.SIGUSR1
-	if !success {
-		sig = syscall.SIGUSR2
+	var status byte
+	if success {
+		status = 1
 	}
-	mainLog.E(kill(os.Getppid(), sig))
+	_, err := p.ready.Write([]byte{status})
+	mainLog.E(err)
+	mainLog.E(p.ready.Close())
 }
 
 // Mount the file system based on the supplied arguments, returning a
@@ -159,9 +136,17 @@ func messageArg0() {
 }
 
 func setuid(uid int) error {
-	return syscall.Setuid(uid)
+	return changeProcessID(uid, os.Getuid(), os.Geteuid(), syscall.Setuid)
 }
 
 func setgid(gid int) error {
-	return syscall.Setgid(gid)
+	return changeProcessID(gid, os.Getgid(), os.Getegid(), syscall.Setgid)
+}
+
+// Restricted processes may be denied even a no-op credential syscall.
+func changeProcessID(target, realID, effectiveID int, set func(int) error) error {
+	if target == realID && target == effectiveID && os.Geteuid() != 0 {
+		return nil
+	}
+	return set(target)
 }

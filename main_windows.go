@@ -42,13 +42,6 @@ func (p *Daemonizer) Daemonize(logFile string) error {
 	return nil
 }
 
-func (p *Daemonizer) Cancel() {
-}
-
-func (p *Daemonizer) Wait() bool {
-	return true
-}
-
 func (p *Daemonizer) NotifySuccess(success bool) {
 }
 
