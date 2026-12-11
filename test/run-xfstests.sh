@@ -42,4 +42,4 @@ sudo apt-get -y install xfslibs-dev uuid-dev libtool-bin \
 	libacl1-dev libaio-dev xfsprogs libgdbm-dev gawk fio dbench \
 	uuid-runtime python3 sqlite3 libcap-dev
 make -j8
-sudo -E ./check -fuse generic/001 generic/005 generic/006 generic/007 generic/011 generic/013 generic/014
+sudo --preserve-env=AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY ./check -fuse generic/001 generic/005 generic/006 generic/007 generic/011 generic/013 generic/014
