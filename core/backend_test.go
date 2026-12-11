@@ -23,6 +23,7 @@ type TestBackend struct {
 	StorageBackend
 	ListBlobsFunc           func(param *ListBlobsInput) (*ListBlobsOutput, error)
 	HeadBlobFunc            func(param *HeadBlobInput) (*HeadBlobOutput, error)
+	PutBlobFunc             func(param *PutBlobInput) (*PutBlobOutput, error)
 	MultipartBlobAddFunc    func(param *MultipartBlobAddInput) (*MultipartBlobAddOutput, error)
 	MultipartBlobCopyFunc   func(param *MultipartBlobCopyInput) (*MultipartBlobCopyOutput, error)
 	MultipartBlobCommitFunc func(param *MultipartBlobCommitInput) (*MultipartBlobCommitOutput, error)
@@ -38,6 +39,7 @@ func NewTestBackend(init *TestBackend) *TestBackend {
 	t.StorageBackend = init.StorageBackend
 	t.ListBlobsFunc = init.ListBlobsFunc
 	t.HeadBlobFunc = init.HeadBlobFunc
+	t.PutBlobFunc = init.PutBlobFunc
 	t.MultipartBlobAddFunc = init.MultipartBlobAddFunc
 	t.MultipartBlobCopyFunc = init.MultipartBlobCopyFunc
 	t.MultipartBlobCommitFunc = init.MultipartBlobCommitFunc
@@ -152,6 +154,9 @@ func (s *TestBackend) GetBlob(param *GetBlobInput) (*GetBlobOutput, error) {
 func (s *TestBackend) PutBlob(param *PutBlobInput) (*PutBlobOutput, error) {
 	s.lock.RLock()
 	defer s.lock.RUnlock()
+	if s.PutBlobFunc != nil {
+		return s.PutBlobFunc(param)
+	}
 	if s.err != nil {
 		return nil, s.err
 	}

@@ -637,6 +637,9 @@ func (inode *Inode) fillXattr() (err error) {
 			err = nil
 			if inode.isDir() {
 				inode.dir.ImplicitDir = true
+				if inode.userMetadata == nil {
+					inode.userMetadata = make(map[string][]byte)
+				}
 			}
 		}
 		return err
