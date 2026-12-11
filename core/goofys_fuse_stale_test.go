@@ -56,6 +56,10 @@ func (s *StaleInodeTest) SetUpTest(t *C) {
 	s.dir = dir.Id
 }
 
+func (s *StaleInodeTest) TearDownTest(t *C) {
+	s.fs.Shutdown()
+}
+
 func (s *StaleInodeTest) TestRequestsForEvictedInodeReturnESTALE(t *C) {
 	ctx := context.Background()
 	id := s.dir
