@@ -1,7 +1,40 @@
-issues:
-  exclude-files:
-    - ".*_test.go"
-    - "conf_azure.go"
-    - "core/backend_adlv2.go"
-    - "core/backend_adlv1.go"
-    - "core/backend_azblob.go"
+version: "2"
+linters:
+  settings:
+    staticcheck:
+      checks:
+        - all
+        - -ST1000
+        - -ST1003
+        - -ST1005
+        - -ST1016
+        - -ST1020
+        - -ST1021
+        - -ST1022
+        - -QF1001
+        - -QF1003
+        - -QF1004
+        - -QF1008
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    paths:
+      - .*_test.go
+      - conf_azure.go
+      - core/backend_adlv2.go
+      - core/backend_adlv1.go
+      - core/backend_azblob.go
+      - third_party$
+      - builtin$
+      - examples$
+formatters:
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
