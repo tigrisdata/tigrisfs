@@ -489,6 +489,20 @@ func (s *GoofysTest) setUpTestTimeout(t *C, timeout time.Duration) {
 	}(s.timeout)
 }
 
+func emptyBucket(t *C, cloud StorageBackend) {
+	for {
+		resp, err := cloud.ListBlobs(&ListBlobsInput{})
+		t.Assert(err, IsNil)
+		if len(resp.Items) == 0 {
+			return
+		}
+		for _, item := range resp.Items {
+			_, err = cloud.DeleteBlob(&DeleteBlobInput{Key: *item.Key})
+			t.Assert(err, IsNil)
+		}
+	}
+}
+
 func (s *GoofysTest) SetUpTest(t *C) {
 	testLog.Infof("Starting %v at %v", t.TestName(), time.Now())
 
@@ -671,14 +685,8 @@ func (s *GoofysTest) SetUpTest(t *C) {
 		_, err := s.cloud.MakeBucket(&MakeBucketInput{})
 		t.Assert(err, IsNil)
 		s.removeBucket = append(s.removeBucket, s.cloud)
-	} else {
-		resp, err := s.cloud.ListBlobs(&ListBlobsInput{})
-		t.Assert(err, IsNil)
-		for _, item := range resp.Items {
-		
-			_, err = s.cloud.DeleteBlob(&DeleteBlobInput{Key: *item.Key})
-			t.Assert(err, IsNil)
-		}
+	} else if os.Getenv("WIPE_BUCKET") != "" {
+		emptyBucket(t, s.cloud)
 	}
 
 	s.setupDefaultEnv(t, "")

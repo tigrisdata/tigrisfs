@@ -57,10 +57,22 @@ if [ "$PROXY_BIN" != "" ]; then
     $PROXY_BIN &
     PROXY_PID=$!
     export EMULATOR=1
-    until curl -s "$ENDPOINT" > /dev/null; do
+    PROXY_UP=0
+    for _ in $(seq 60); do
+        if curl -s "$ENDPOINT" > /dev/null; then
+            PROXY_UP=1
+            break
+        fi
+        if ! kill -0 "$PROXY_PID" 2>/dev/null; then
+            break
+        fi
         echo "Waiting for proxy up..."
         sleep 1
     done
+    if [ "$PROXY_UP" != "1" ]; then
+        echo "Proxy did not start accepting connections on $ENDPOINT" >&2
+        exit 1
+    fi
 elif [ "$TIMEOUT" == "10m" ]; then
     # higher timeout for testing to real cloud
     TIMEOUT=45m
