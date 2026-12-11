@@ -70,3 +70,25 @@ func (s *ImplicitDirMetadataTest) TestFillXattrOnDirWithoutObjectLeavesEmptyMap(
 	t.Assert(dir.fillXattr(), IsNil)
 	t.Assert(heads, Equals, 1)
 }
+
+func (s *ImplicitDirMetadataTest) TestFillXattrKeepsMetadataSetDuringHead(t *C) {
+	fs := &Goofys{flags: cfg.DefaultFlags()}
+	root := NewInode(fs, nil, "")
+	root.ToDir()
+	dir := NewInode(fs, root, "listed-only")
+	dir.ToDir()
+	fs.setCloud(NewTestBackend(&TestBackend{
+		HeadBlobFunc: func(*HeadBlobInput) (*HeadBlobOutput, error) {
+			dir.mu.Lock()
+			dir.userMetadata = map[string][]byte{"concurrent": []byte("kept")}
+			dir.mu.Unlock()
+
+			return nil, syscall.ENOENT
+		},
+	}))
+	dir.mu.Lock()
+	defer dir.mu.Unlock()
+
+	t.Assert(dir.fillXattr(), IsNil)
+	t.Assert(string(dir.userMetadata["concurrent"]), Equals, "kept")
+}
