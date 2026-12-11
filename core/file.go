@@ -450,7 +450,7 @@ func (inode *Inode) retryRead(cloud StorageBackend, key string, req *pendingRead
 	inode.readError = err
 	inode.mu.Unlock()
 	inode.fs.activeBufferReads.Add(-1)
-	if atomic.LoadInt32(&inode.fs.wantFree) > 0 {
+	if inode.fs.reclaimers.Load() > 0 {
 		inode.fs.WakeupFlusher()
 	}
 	if err != nil {

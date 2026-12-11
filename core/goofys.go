@@ -57,6 +57,7 @@ type Goofys struct {
 
 	bufferPool        *BufferPool
 	wantFree          int32
+	reclaimers        atomic.Int32 // allocators scanning or waiting for reclaimable buffers
 	activeBufferReads atomic.Int64 // backend reads that have reserved their buffers
 
 	shutdown   int32
@@ -533,8 +534,8 @@ func (fs *Goofys) FreeSomeCleanBuffers(origSize int64) (int64, bool) {
 func (fs *Goofys) reclaimBuffers(origSize int64, mayExceedLimit func() bool) (int64, bool) {
 	// Register before scanning so a backend read that releases its pin
 	// during the scan knows to notify this allocator.
-	atomic.AddInt32(&fs.wantFree, 1)
-	defer atomic.AddInt32(&fs.wantFree, -1)
+	fs.reclaimers.Add(1)
+	defer fs.reclaimers.Add(-1)
 	generation := fs.flushGeneration.Load()
 	hadWork := fs.inodeQueue.Size() > 0 || fs.activeBufferReads.Load() > 0
 	freed := fs.evictCleanBuffers(origSize)
@@ -548,8 +549,12 @@ func (fs *Goofys) reclaimBuffers(origSize int64, mayExceedLimit func() bool) (in
 		return freed, true
 	}
 	if haveWork {
+		// Let the flusher touch an open, partially written part only after
+		// eviction failed to satisfy the reservation.
+		atomic.AddInt32(&fs.wantFree, 1)
 		fs.bufferPool.mu.Unlock()
 		fs.waitForFlushEvent(generation)
+		atomic.AddInt32(&fs.wantFree, -1)
 		fs.bufferPool.mu.Lock()
 	}
 	return freed, haveWork

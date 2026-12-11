@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -242,4 +243,35 @@ func TestAllocationWaitsForReservedReadToUnpin(t *testing.T) {
 			t.Fatal("allocator missed the read releasing its pin")
 		}
 	})
+}
+
+type observeEviction struct {
+	BufferListHelpers
+	onEvict func()
+}
+
+func (h observeEviction) UnqueueCleanBuffer(buf *FileBuffer) {
+	h.onEvict()
+	h.BufferListHelpers.UnqueueCleanBuffer(buf)
+}
+
+func TestCleanEvictionDoesNotRequestDirtyFlush(t *testing.T) {
+	fs := &Goofys{flags: cfg.DefaultFlags()}
+	fs.flusherCond = sync.NewCond(&fs.flusherMu)
+	fs.bufferPool = &BufferPool{cur: 1, max: 1, FreeSomeCleanBuffers: fs.FreeSomeCleanBuffers}
+	inode := NewInode(fs, nil, "file")
+	inode.buffers.Add(0, []byte{'x'}, BUF_CLEAN, false)
+	var evicted bool
+	inode.buffers.helpers = observeEviction{inode.buffers.helpers, func() {
+		evicted = true
+		if atomic.LoadInt32(&fs.wantFree) != 0 {
+			t.Error("flusher saw write pressure while clean eviction could satisfy the reservation")
+		}
+	}}
+	if err := fs.bufferPool.Use(1, false); err != nil {
+		t.Fatal(err)
+	}
+	if !evicted {
+		t.Fatal("expected to reclaim the clean byte")
+	}
 }
