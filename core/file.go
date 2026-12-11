@@ -949,6 +949,13 @@ func (a *renameAttempt) holdsObject(place renameTarget) (bool, error) {
 	return a.object.matches(head), nil
 }
 
+func (inode *Inode) renamedObject() objectIdentity {
+	if inode.oldParent == nil {
+		return inode.knownObject()
+	}
+	return inode.oldObject
+}
+
 func (inode *Inode) knownObject() objectIdentity {
 	return objectIdentity{etag: inode.knownETag, size: inode.knownSize}
 }
@@ -1096,7 +1103,7 @@ type renameFallback struct {
 }
 
 func (inode *Inode) fallbackAfterRename(usedKey string, err error) renameFallback {
-	fallback := renameFallback{object: inode.oldObject}
+	fallback := renameFallback{object: inode.renamedObject()}
 	if err == nil || inode.isDir() || mapAwsError(err) != syscall.ENOENT {
 		return fallback
 	}

@@ -615,3 +615,40 @@ func (s *InstantRenameTest) TestReadFollowsObjectThatMovesWhileBeingRead(t *C) {
 	assertSettledAt(t, fs, file, "c")
 	t.Assert(store.keys(), DeepEquals, []string{"c"})
 }
+
+func (s *InstantRenameTest) TestReadStartedBeforeRenameFindsObjectSavedAgainSince(t *C) {
+	store := newRenameStore(map[string]string{"a": "data"})
+	fs := store.mount(t)
+	defer fs.Shutdown()
+
+	file, err := fs.LookupPath("a")
+	t.Assert(err, IsNil)
+	renamed := false
+	store.onGet = func(key string) {
+		if key != "a" || renamed {
+			return
+		}
+		renamed = true
+		root := rootOf(fs)
+		if root.Rename("a", root, "b") != nil {
+			return
+		}
+		waitUntilSettled(t, fs, file)
+		store.mu.Lock()
+		store.objects["b"] = "DATA"
+		store.mu.Unlock()
+		file.mu.Lock()
+		file.updateFromFlush(4, PString(`"DATA"`), nil, nil)
+		file.mu.Unlock()
+	}
+
+	fh, err := file.OpenFile()
+	t.Assert(err, IsNil)
+	data, n, err := fh.ReadFile(0, 4)
+	t.Assert(err, IsNil)
+	t.Assert(n, Equals, 4)
+	t.Assert(string(data[0]), Equals, "DATA")
+	fh.Release()
+	t.Assert(store.readCalls(), DeepEquals, []string{"a", "b"})
+	assertSettledAt(t, fs, file, "b")
+}
