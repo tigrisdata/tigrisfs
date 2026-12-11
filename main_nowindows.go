@@ -136,9 +136,17 @@ func messageArg0() {
 }
 
 func setuid(uid int) error {
-	return syscall.Setuid(uid)
+	return changeProcessID(uid, os.Getuid(), os.Geteuid(), syscall.Setuid)
 }
 
 func setgid(gid int) error {
-	return syscall.Setgid(gid)
+	return changeProcessID(gid, os.Getgid(), os.Getegid(), syscall.Setgid)
+}
+
+// Restricted processes may be denied even a no-op credential syscall.
+func changeProcessID(target, realID, effectiveID int, set func(int) error) error {
+	if target == realID && target == effectiveID && os.Geteuid() != 0 {
+		return nil
+	}
+	return set(target)
 }

@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -176,24 +177,31 @@ func main() {
 			bucketName,
 			flags)
 
+		pprof := flags.PProf
+		if pprof == "" {
+			pprof = os.Getenv("PPROF")
+		}
+		var profiler net.Listener
+		if err == nil && pprof != "" {
+			if !strings.Contains(pprof, ":") {
+				pprof = "127.0.0.1:" + pprof
+			}
+			// Reserve a privileged port while still root. Serve only once ready.
+			var listenErr error
+			profiler, listenErr = net.Listen("tcp", pprof)
+			mainLog.E(listenErr)
+		}
 		if err == nil {
 			err = finishMountStartup(func() error {
 				return dropPrivileges(flags.Setuid, flags.Setgid, setuid, setgid)
 			}, mfs.Unmount)
 		}
-
-		pprof := flags.PProf
-		if pprof == "" && os.Getenv("PPROF") != "" {
-			pprof = os.Getenv("PPROF")
-		}
-		if pprof != "" && err == nil {
-			go func() {
-				addr := pprof
-				if !strings.Contains(addr, ":") {
-					addr = "127.0.0.1:" + addr
-				}
-				mainLog.Println(http.ListenAndServe(addr, nil))
-			}()
+		if profiler != nil {
+			if err != nil {
+				mainLog.E(profiler.Close())
+			} else {
+				go func() { mainLog.E(http.Serve(profiler, nil)) }()
+			}
 		}
 
 		if err != nil {
