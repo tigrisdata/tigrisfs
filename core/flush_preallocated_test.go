@@ -9,7 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"sort"
+	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,15 +23,21 @@ import (
 	"github.com/tigrisdata/tigrisfs/core/cfg"
 )
 
+type fakeS3Part struct {
+	data []byte
+	etag string
+}
+
 // fakeObjectS3 is an in-memory S3 server for one bucket. Unlike a server that
 // only answers, it keeps what is uploaded: multipart uploads become objects
 // that can be read back in ranges and copied from, which a flush needs when
 // it has to read a part back before it can write it again.
 type fakeObjectS3 struct {
-	mu      sync.Mutex
-	objects map[string][]byte
-	uploads map[string]map[int][]byte
-	nextID  int
+	mu       sync.Mutex
+	objects  map[string][]byte
+	uploads  map[string]map[int]fakeS3Part
+	nextID   int
+	nextETag int
 	// zeroParts counts the uploaded parts that held only zeroes
 	zeroParts int
 	// completed counts the finished multipart uploads
@@ -41,7 +48,7 @@ type fakeObjectS3 struct {
 
 func newFakeObjectS3(t *testing.T) (*fakeObjectS3, *httptest.Server) {
 	t.Helper()
-	s := &fakeObjectS3{objects: map[string][]byte{}, uploads: map[string]map[int][]byte{}}
+	s := &fakeObjectS3{objects: map[string][]byte{}, uploads: map[string]map[int]fakeS3Part{}}
 	server := httptest.NewServer(s)
 	t.Cleanup(server.Close)
 	return s, server
@@ -65,7 +72,7 @@ func byteRange(header string, size int) (first, last int, ok bool) {
 }
 
 func (s *fakeObjectS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	body, _ := io.ReadAll(r.Body)
+	body, readErr := io.ReadAll(r.Body)
 	query := r.URL.Query()
 	key := r.URL.Path
 	s.mu.Lock()
@@ -75,6 +82,10 @@ func (s *fakeObjectS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.failed = append(s.failed, fmt.Sprintf("%s %s: %s", r.Method, r.URL, code))
 		w.WriteHeader(status)
 		fmt.Fprintf(w, "<Error><Code>%s</Code><Message>fake</Message></Error>", code)
+	}
+	if readErr != nil {
+		fail(http.StatusBadRequest, "IncompleteBody")
+		return
 	}
 	objectHeaders := func(size int) {
 		w.Header().Set("Content-Length", strconv.Itoa(size))
@@ -86,7 +97,7 @@ func (s *fakeObjectS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && query.Has("uploads"):
 		s.nextID++
 		id := fmt.Sprintf("upload-%d", s.nextID)
-		s.uploads[id] = map[int][]byte{}
+		s.uploads[id] = map[int]fakeS3Part{}
 		fmt.Fprintf(w, "<InitiateMultipartUploadResult><UploadId>%s</UploadId></InitiateMultipartUploadResult>", id)
 
 	case r.Method == http.MethodPut && query.Has("partNumber"):
@@ -95,14 +106,20 @@ func (s *fakeObjectS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(http.StatusNotFound, "NoSuchUpload")
 			return
 		}
-		number, _ := strconv.Atoi(query.Get("partNumber"))
+		number, err := strconv.Atoi(query.Get("partNumber"))
+		if err != nil || number < 1 || number > 10000 {
+			fail(http.StatusBadRequest, "InvalidArgument")
+			return
+		}
+		s.nextETag++
+		etag := fmt.Sprintf(`"part-%d"`, s.nextETag)
 		source := r.Header.Get("X-Amz-Copy-Source")
 		if source == "" {
-			parts[number] = body
+			parts[number] = fakeS3Part{body, etag}
 			if len(bytes.Trim(body, "\x00")) == 0 {
 				s.zeroParts++
 			}
-			w.Header().Set("ETag", `"part"`)
+			w.Header().Set("ETag", etag)
 			return
 		}
 		// UploadPartCopy
@@ -119,8 +136,8 @@ func (s *fakeObjectS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		parts[number] = bytes.Clone(object[first : last+1])
-		fmt.Fprint(w, `<CopyPartResult><ETag>"part"</ETag></CopyPartResult>`)
+		parts[number] = fakeS3Part{bytes.Clone(object[first : last+1]), etag}
+		fmt.Fprintf(w, "<CopyPartResult><ETag>%s</ETag></CopyPartResult>", etag)
 
 	case r.Method == http.MethodPost && query.Has("uploadId"):
 		parts := s.uploads[query.Get("uploadId")]
@@ -130,27 +147,34 @@ func (s *fakeObjectS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var request struct {
 			Parts []struct {
-				PartNumber int `xml:"PartNumber"`
+				PartNumber int    `xml:"PartNumber"`
+				ETag       string `xml:"ETag"`
 			} `xml:"Part"`
 		}
 		if err := xml.Unmarshal(body, &request); err != nil {
 			fail(http.StatusBadRequest, "MalformedXML")
 			return
 		}
-		numbers := make([]int, 0, len(request.Parts))
-		for _, p := range request.Parts {
-			numbers = append(numbers, p.PartNumber)
-		}
-		sort.Ints(numbers)
 		var object []byte
-		for _, number := range numbers {
-			object = append(object, parts[number]...)
+		previous := 0
+		for _, p := range request.Parts {
+			if p.PartNumber <= previous {
+				fail(http.StatusBadRequest, "InvalidPartOrder")
+				return
+			}
+			part, ok := parts[p.PartNumber]
+			if !ok || p.ETag != part.etag {
+				fail(http.StatusBadRequest, "InvalidPart")
+				return
+			}
+			object = append(object, part.data...)
+			previous = p.PartNumber
 		}
 		s.objects[key] = object
 		delete(s.uploads, query.Get("uploadId"))
 		s.completed++
 		fmt.Fprintf(w, `<CompleteMultipartUploadResult><ETag>"etag%d-%d"</ETag></CompleteMultipartUploadResult>`,
-			s.completed, len(numbers))
+			s.completed, len(request.Parts))
 
 	case r.Method == http.MethodDelete && query.Has("uploadId"):
 		delete(s.uploads, query.Get("uploadId"))
@@ -219,6 +243,20 @@ func (s *fakeObjectS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // has the data that was written, including data written over parts that had
 // already been uploaded and dropped from memory.
 func TestWritePreallocatedFileUnderMemoryPressure(t *testing.T) {
+	// A regressed writer can stay blocked even after filesystem shutdown.
+	// Run the workload in a child so it cannot outlive a failed test.
+	const childEnv = "TIGRISFS_TEST_PREALLOCATED_CHILD"
+	if os.Getenv(childEnv) != "1" {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWritePreallocatedFileUnderMemoryPressure$", "-test.timeout=45s")
+		cmd.Env = append(os.Environ(), childEnv+"=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("preallocated write: %v\n%s", err, output)
+		}
+		return
+	}
+
 	const (
 		MiB          = 1024 * 1024
 		partSize     = 5 * MiB

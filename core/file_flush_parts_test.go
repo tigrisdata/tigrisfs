@@ -2,7 +2,11 @@ package core
 
 import (
 	"reflect"
+	"sync"
 	"testing"
+	"testing/synctest"
+
+	"github.com/tigrisdata/tigrisfs/core/cfg"
 )
 
 func TestZeroPartsToFlush(t *testing.T) {
@@ -94,6 +98,50 @@ func TestZeroPartsToFlush(t *testing.T) {
 				t.Errorf("zeroPartsToFlush = %v at priority %d, expected %v at priority %d",
 					parts, priority, tc.expectedParts, tc.expectedPriority)
 			}
+		})
+	}
+}
+
+func TestScheduleZeroPartsUnderPressure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		wantFree int32
+		perFile  int
+		global   int64
+		want     int
+	}{
+		{"idle", 0, 3, 4, 0},
+		{"per-file limit", 1, 3, 4, 3},
+		{"global limit", 1, 4, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fs := &Goofys{flags: cfg.DefaultFlags(), wantFree: tc.wantFree, flushPriorities: make([]int64, MAX_FLUSH_PRIORITY+1)}
+				fs.flags.MaxParallelParts = tc.perFile
+				fs.flags.MaxFlushers = tc.global
+				fs.flusherCond = sync.NewCond(&fs.flusherMu)
+				fs.setCloud(nil)
+				root := NewInode(fs, nil, "")
+				root.ToDir()
+				inode := NewInode(fs, root, "file")
+				inode.fileHandles = 1
+				_, size := fs.partRange(0)
+				inode.Attributes.Size = 6 * size
+				inode.lastWriteEnd = 5 * size
+				inode.buffers.ZeroRange(0, inode.Attributes.Size)
+				// Part zero needs an evicted byte to be read back. All five
+				// subsequent parts contain only preallocated zeroes.
+				inode.buffers.Add(0, []byte{1}, BUF_FL_CLEARED, false)
+
+				// Workers cannot finish until we release the inode lock.
+				// The nil MPU then takes the canceled-upload exit in flushPart.
+				inode.mu.Lock()
+				defer inode.mu.Unlock()
+				started, _ := inode.sendUploadParts(3)
+				if started != (tc.want > 0) || inode.IsFlushing != tc.want {
+					t.Errorf("started=%v, scheduled=%d, want %d parts", started, inode.IsFlushing, tc.want)
+				}
+			})
 		})
 	}
 }
