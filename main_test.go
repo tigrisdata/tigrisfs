@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/tigrisdata/tigrisfs/core/cfg"
 	"github.com/urfave/cli"
@@ -115,7 +117,7 @@ func TestDropPrivileges(t *testing.T) {
 			startUID:    1000,
 			uid:         1000, gid: 2000,
 			expectedUID: 1000, expectedGID: 0,
-			calls:     []string{"setgid", "setuid"},
+			calls:     []string{"setgid"},
 			expectErr: true,
 		},
 	}
@@ -254,4 +256,65 @@ func TestMainHelperProcess(t *testing.T) {
 	}
 	os.Args = []string{"tigrisfs", arg}
 	main()
+}
+
+func TestFinishMountStartup(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		dropErr, unmountErr error
+	}{
+		{"ready", nil, nil},
+		{"drop failed", syscall.EPERM, nil},
+		{"cleanup also failed", syscall.EPERM, syscall.EBUSY},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			unmounts := 0
+			err := finishMountStartup(func() error { return tc.dropErr }, func() error {
+				unmounts++
+				return tc.unmountErr
+			})
+			if tc.dropErr == nil {
+				if err != nil || unmounts != 0 {
+					t.Fatalf("ready mount: err=%v unmounts=%d", err, unmounts)
+				}
+				return
+			}
+			if !errors.Is(err, tc.dropErr) || unmounts != 1 || (tc.unmountErr != nil && !errors.Is(err, tc.unmountErr)) {
+				t.Fatalf("failed startup: err=%v unmounts=%d", err, unmounts)
+			}
+		})
+	}
+}
+
+func TestDaemonReadiness(t *testing.T) {
+	if !canDaemonize {
+		t.Skip("daemon mode requires Unix")
+	}
+	const outcomeEnv = "TIGRISFS_TEST_DAEMON_OUTCOME"
+	if outcome := os.Getenv(outcomeEnv); outcome != "" {
+		d := NewDaemonizer()
+		if err := d.Daemonize("stderr"); err != nil {
+			os.Exit(1)
+		}
+		if outcome != "early exit" {
+			d.NotifySuccess(outcome == "ready")
+		}
+		os.Exit(0)
+	}
+	for _, outcome := range []string{"ready", "failed", "early exit"} {
+		t.Run(outcome, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDaemonReadiness$")
+			cmd.Env = append(os.Environ(), outcomeEnv+"="+outcome)
+			out, err := cmd.CombinedOutput()
+			wantCode := 1
+			if outcome == "ready" {
+				wantCode = 0
+			}
+			if ctx.Err() != nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != wantCode {
+				t.Fatalf("daemon readiness %q: err=%v, output=%s", outcome, err, out)
+			}
+		})
+	}
 }

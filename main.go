@@ -41,18 +41,28 @@ var mainLog = log.GetLogger("main")
 // The group has to go first: once the process is no longer root it is not
 // allowed to change its group.
 func dropPrivileges(uid, gid int, setuid, setgid func(int) error) error {
-	var errs []error
 	if gid != 0 {
 		if err := setgid(gid); err != nil {
-			errs = append(errs, fmt.Errorf("setgid(%d): %w", gid, err))
+			return fmt.Errorf("setgid(%d): %w", gid, err)
 		}
 	}
 	if uid != 0 {
 		if err := setuid(uid); err != nil {
-			errs = append(errs, fmt.Errorf("setuid(%d): %w", uid, err))
+			return fmt.Errorf("setuid(%d): %w", uid, err)
 		}
 	}
-	return errors.Join(errs...)
+	return nil
+}
+
+// A mount is ready only after the daemon assumes the requested identity.
+func finishMountStartup(drop func() error, unmount func() error) error {
+	if err := drop(); err != nil {
+		if cleanupErr := unmount(); cleanupErr != nil {
+			return errors.Join(err, fmt.Errorf("unmount after privilege drop failed: %w", cleanupErr))
+		}
+		return err
+	}
+	return nil
 }
 
 // checkArgs reports whether --help was given, and otherwise whether the
@@ -166,11 +176,17 @@ func main() {
 			bucketName,
 			flags)
 
+		if err == nil {
+			err = finishMountStartup(func() error {
+				return dropPrivileges(flags.Setuid, flags.Setgid, setuid, setgid)
+			}, mfs.Unmount)
+		}
+
 		pprof := flags.PProf
 		if pprof == "" && os.Getenv("PPROF") != "" {
 			pprof = os.Getenv("PPROF")
 		}
-		if pprof != "" {
+		if pprof != "" && err == nil {
 			go func() {
 				addr := pprof
 				if !strings.Contains(addr, ":") {
@@ -204,9 +220,6 @@ func main() {
 			}
 			// Let the user unmount with Ctrl-C (SIGINT)
 			registerSIGINTHandler(fs, mfs, flags)
-
-			// Drop root privileges
-			mainLog.E(dropPrivileges(flags.Setuid, flags.Setgid, setuid, setgid))
 
 			// Wait for the file system to be unmounted.
 			err = mfs.Join(context.Background())
