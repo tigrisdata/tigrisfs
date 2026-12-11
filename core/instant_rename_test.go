@@ -484,3 +484,55 @@ func (s *InstantRenameTest) TestListingSeesBothNamesAsChangingDuringRename(t *C)
 
 	t.Assert(changing, Equals, [2]int{1, 1})
 }
+
+func (s *InstantRenameTest) TestReadSkipsAnotherFileAtAnEarlierTarget(t *C) {
+	store := newRenameStore(map[string]string{"a": "data", "c": "else"})
+	var fs *Goofys
+	retrySent := make(chan struct{})
+	answer := make(chan struct{})
+	store.onRename = func(call int, commit func() error) error {
+		switch call {
+		case 1:
+			if err := commit(); err != nil {
+				return err
+			}
+			root := rootOf(fs)
+			if err := root.Rename("b", root, "c"); err != nil {
+				return err
+			}
+			return syscall.EIO
+		case 2:
+			close(retrySent)
+			<-answer
+		}
+		return commit()
+	}
+	fs = store.mount(t)
+	defer fs.Shutdown()
+
+	_, err := fs.LookupPath("c")
+	t.Assert(err, IsNil)
+	file := renameInRoot(t, fs, "a", "b")
+	<-retrySent
+	root := rootOf(fs)
+	t.Assert(root.Rename("c", root, "d"), IsNil)
+
+	fh, err := file.OpenFile()
+	t.Assert(err, IsNil)
+	data, n, err := fh.ReadFile(0, 4)
+	t.Assert(err, IsNil)
+	t.Assert(n, Equals, 4)
+	t.Assert(string(data[0]), Equals, "data")
+	fh.Release()
+	t.Assert(store.readCalls(), DeepEquals, []string{"a", "b"})
+
+	userMetadata, err := file.GetXattr("s3.etag")
+	t.Assert(err, IsNil)
+	t.Assert(string(userMetadata), Equals, `"data"`)
+
+	close(answer)
+	assertSettledAt(t, fs, file, "d")
+	store.mu.Lock()
+	t.Assert(store.objects["d"], Equals, "data")
+	store.mu.Unlock()
+}

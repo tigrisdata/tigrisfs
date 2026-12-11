@@ -27,6 +27,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/tigrisdata/tigrisfs/core/cfg"
 )
 
 type FileHandle struct {
@@ -404,13 +406,12 @@ func (inode *Inode) retryRead(cloud StorageBackend, key string, offset, size uin
 	}
 	err = readFrom(key)
 	inode.mu.Lock()
-	movedKeys := inode.keysAfterRename(key, err)
+	fallback := inode.fallbackAfterRename(key, err)
 	inode.mu.Unlock()
-	for _, movedKey := range movedKeys {
+	if movedKey, _, findErr := fallback.find(inode.fs.flags, cloud); findErr != nil {
+		err = findErr
+	} else if movedKey != "" {
 		err = readFrom(movedKey)
-		if mapAwsError(err) != syscall.ENOENT {
-			break
-		}
 	}
 	if allocated != int64(size) {
 		err1 := inode.fs.bufferPool.Use(int64(allocated)-int64(size), true)
@@ -935,10 +936,19 @@ func (a *renameAttempt) holdsObject(place renameTarget) (bool, error) {
 		}
 		return false, err
 	}
-	if head.Size != a.size {
-		return false, nil
+	return objectIdentity{etag: a.etag, size: a.size}.matches(head), nil
+}
+
+type objectIdentity struct {
+	etag string
+	size uint64
+}
+
+func (o objectIdentity) matches(head *HeadBlobOutput) bool {
+	if head.Size != o.size {
+		return false
 	}
-	return a.etag == "" || head.ETag == nil || *head.ETag == a.etag, nil
+	return o.etag == "" || head.ETag == nil || *head.ETag == o.etag
 }
 
 func (a *renameAttempt) forgetTriedExcept(keep renameTarget) {
@@ -1066,14 +1076,19 @@ func (inode *Inode) sendRenameSpecial() {
 	}()
 }
 
-func (inode *Inode) keysAfterRename(usedKey string, err error) []string {
+type renameFallback struct {
+	keys   []string
+	object objectIdentity
+}
+
+func (inode *Inode) fallbackAfterRename(usedKey string, err error) renameFallback {
+	fallback := renameFallback{object: objectIdentity{etag: inode.knownETag, size: inode.knownSize}}
 	if err == nil || inode.isDir() || mapAwsError(err) != syscall.ENOENT {
-		return nil
+		return fallback
 	}
-	var keys []string
 	add := func(key string) {
-		if key != usedKey && !slices.Contains(keys, key) {
-			keys = append(keys, key)
+		if key != usedKey && !slices.Contains(fallback.keys, key) {
+			fallback.keys = append(fallback.keys, key)
 		}
 	}
 	for i := len(inode.renameTried) - 1; i >= 0; i-- {
@@ -1081,7 +1096,20 @@ func (inode *Inode) keysAfterRename(usedKey string, err error) []string {
 	}
 	_, current := inode.cloud()
 	add(current)
-	return keys
+	return fallback
+}
+
+func (f renameFallback) find(flags *cfg.FlagStorage, cloud StorageBackend) (string, *HeadBlobOutput, error) {
+	for _, key := range f.keys {
+		head, err := RetryHeadBlob(flags, cloud, &HeadBlobInput{Key: key})
+		if err == nil && f.object.matches(head) {
+			return key, head, nil
+		}
+		if err != nil && mapAwsError(err) != syscall.ENOENT {
+			return "", nil, err
+		}
+	}
+	return "", nil, nil
 }
 
 func (inode *Inode) sendRenameCopy() {

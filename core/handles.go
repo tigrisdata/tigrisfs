@@ -632,13 +632,14 @@ func (inode *Inode) fillXattr() (err error) {
 	inode.mu.Unlock()
 	resp, err := RetryHeadBlob(inode.fs.flags, cloud, &HeadBlobInput{Key: key})
 	inode.mu.Lock()
-	movedKeys := inode.keysAfterRename(key, err)
-	for _, movedKey := range movedKeys {
+	if fallback := inode.fallbackAfterRename(key, err); len(fallback.keys) > 0 {
 		inode.mu.Unlock()
-		resp, err = RetryHeadBlob(inode.fs.flags, cloud, &HeadBlobInput{Key: movedKey})
+		movedKey, head, findErr := fallback.find(inode.fs.flags, cloud)
 		inode.mu.Lock()
-		if mapAwsError(err) != syscall.ENOENT {
-			break
+		if findErr != nil {
+			err = findErr
+		} else if movedKey != "" {
+			resp, err = head, nil
 		}
 	}
 	if err != nil {
