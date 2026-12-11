@@ -44,6 +44,9 @@ type BufferPool struct {
 	gcPrev     uint64
 	gcInterval uint64
 
+	// Reclaim immediately available buffers for reservations that may exceed
+	// the limit. A flush cannot wait for its own I/O to free memory.
+	evictCleanBuffers    func(size int64) int64
 	FreeSomeCleanBuffers func(size int64) (int64, bool)
 }
 
@@ -108,6 +111,10 @@ func (pool *BufferPool) UseUnlocked(size int64, ignoreMemoryLimit bool) error {
 	newSize := atomic.AddInt64(&pool.cur, size)
 
 	if size > 0 && newSize > pool.max {
+		if ignoreMemoryLimit && pool.evictCleanBuffers != nil {
+			pool.evictCleanBuffers(newSize - pool.max)
+			return nil
+		}
 		// Try to free clean buffers, then flush dirty buffers
 		freed, canFreeMoreAsync := pool.FreeSomeCleanBuffers(newSize - pool.max)
 		bufferLog.Debugf("Freed %v, now: %v/%v", freed, newSize, pool.max)
