@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"errors"
+	"os"
+	"os/exec"
 	"reflect"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -212,4 +215,43 @@ func TestCheckArgs(t *testing.T) {
 			}
 		})
 	}
+}
+
+// mainHelperEnv carries the command line argument for the child process
+// that TestHelpFlagRunsMain starts.
+const mainHelperEnv = "TIGRISFS_TEST_MAIN_ARG"
+
+// TestHelpFlagRunsMain runs the real main() in a child process with a help
+// flag as its only argument. TestCheckArgs covers checkArgs, but replaces the
+// app's action, so it cannot tell whether main() uses it: without the help
+// handling in main(), these runs print "takes exactly two arguments" and
+// exit 1.
+func TestHelpFlagRunsMain(t *testing.T) {
+	for _, flag := range []string{"--help", "-h"} {
+		t.Run(flag, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestMainHelperProcess$")
+			cmd.Env = append(os.Environ(), mainHelperEnv+"="+flag)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("main() with %s did not exit successfully: %v\n%s", flag, err, out)
+			}
+			if !strings.Contains(string(out), "USAGE:") {
+				t.Errorf("main() with %s did not print the help:\n%s", flag, out)
+			}
+			if strings.Contains(string(out), "takes exactly two arguments") {
+				t.Errorf("main() with %s reported an argument error:\n%s", flag, out)
+			}
+		})
+	}
+}
+
+// TestMainHelperProcess is not a test of its own: it is main() for the child
+// process that TestHelpFlagRunsMain starts.
+func TestMainHelperProcess(t *testing.T) {
+	arg := os.Getenv(mainHelperEnv)
+	if arg == "" {
+		t.Skip("only runs as the child process of TestHelpFlagRunsMain")
+	}
+	os.Args = []string{"tigrisfs", arg}
+	main()
 }
