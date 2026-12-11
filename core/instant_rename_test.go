@@ -162,6 +162,7 @@ func (s *renameStore) readCalls() []string {
 func (s *renameStore) mount(t *C) *Goofys {
 	flags := cfg.DefaultFlags()
 	flags.StatCacheTTL = time.Minute
+	flags.RetryInterval = 10 * time.Millisecond
 	backend := &TestBackend{
 		err:            syscall.ENOSYS,
 		capabilities:   &Capabilities{Name: "s3", MaxMultipartSize: 5 * 1024 * 1024 * 1024, IsTigris: true},
@@ -192,6 +193,7 @@ func renameInRoot(t *C, fs *Goofys, from, to string) *Inode {
 }
 
 func assertSettledAt(t *C, fs *Goofys, file *Inode, name string) {
+	waitUntilSettled(t, fs, file)
 	root := rootOf(fs)
 	t.Assert(root.findChild(name), Equals, file)
 	file.mu.Lock()
@@ -204,6 +206,41 @@ func assertSettledAt(t *C, fs *Goofys, file *Inode, name string) {
 	defer root.mu.Unlock()
 	t.Assert(root.dir.DeletedChildren, HasLen, 0)
 	t.Assert(atomic.LoadInt64(&root.dir.ModifiedChildren), Equals, int64(0))
+}
+
+func waitUntilSettled(t *C, fs *Goofys, file *Inode) {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		file.mu.Lock()
+		settled := file.oldParent == nil && file.CacheState == ST_CACHED && file.IsFlushing == 0
+		file.mu.Unlock()
+		if settled {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%v never finished its rename", file.FullName())
+		}
+		fs.WakeupFlusher()
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func (s *renameStore) failFirstRename(fs **Goofys, commitFirst bool, thenRename [2]string) {
+	s.onRename = func(call int, commit func() error) error {
+		if call != 1 {
+			return commit()
+		}
+		if commitFirst {
+			if err := commit(); err != nil {
+				return err
+			}
+		}
+		root := rootOf(*fs)
+		if err := root.Rename(thenRename[0], root, thenRename[1]); err != nil {
+			return err
+		}
+		return syscall.EIO
+	}
 }
 
 func waitUntilGone(t *C, fs *Goofys, name string) {
@@ -353,4 +390,97 @@ func (s *InstantRenameTest) TestMetadataLookupBeforeRenameAnswerFollowsObject(t 
 
 	close(answer)
 	t.Assert(file.SyncFile(), IsNil)
+}
+
+func (s *InstantRenameTest) TestFailedRenameThatLandedIsFoundAfterAnotherRename(t *C) {
+	store := newRenameStore(map[string]string{"a": "data"})
+	var fs *Goofys
+	store.failFirstRename(&fs, true, [2]string{"b", "c"})
+	fs = store.mount(t)
+	defer fs.Shutdown()
+
+	file := renameInRoot(t, fs, "a", "b")
+	waitUntilSettled(t, fs, file)
+
+	t.Assert(store.renameCalls(), DeepEquals, []string{"a -> b", "a -> c", "b -> c"})
+	t.Assert(store.keys(), DeepEquals, []string{"c"})
+	assertSettledAt(t, fs, file, "c")
+}
+
+func (s *InstantRenameTest) TestFailedRenameThatLandedIsUndoneAfterRenameBack(t *C) {
+	store := newRenameStore(map[string]string{"a": "data"})
+	var fs *Goofys
+	store.failFirstRename(&fs, true, [2]string{"b", "a"})
+	fs = store.mount(t)
+	defer fs.Shutdown()
+
+	file := renameInRoot(t, fs, "a", "b")
+	waitUntilSettled(t, fs, file)
+
+	t.Assert(store.renameCalls(), DeepEquals, []string{"a -> b", "b -> a"})
+	t.Assert(store.keys(), DeepEquals, []string{"a"})
+	assertSettledAt(t, fs, file, "a")
+}
+
+func (s *InstantRenameTest) TestFailedRenameThatNeverLandedLeavesNoTraceAfterRenameBack(t *C) {
+	store := newRenameStore(map[string]string{"a": "data"})
+	var fs *Goofys
+	store.failFirstRename(&fs, false, [2]string{"b", "a"})
+	fs = store.mount(t)
+	defer fs.Shutdown()
+
+	file := renameInRoot(t, fs, "a", "b")
+	waitUntilSettled(t, fs, file)
+
+	t.Assert(store.renameCalls(), DeepEquals, []string{"a -> b"})
+	t.Assert(store.keys(), DeepEquals, []string{"a"})
+	assertSettledAt(t, fs, file, "a")
+}
+
+func (s *InstantRenameTest) TestReadFollowsObjectToIntermediateName(t *C) {
+	store := newRenameStore(map[string]string{"a": "data"})
+	committed, answer := store.holdAnswerAfterCommit()
+	fs := store.mount(t)
+	defer fs.Shutdown()
+
+	file := renameInRoot(t, fs, "a", "b")
+	<-committed
+	root := rootOf(fs)
+	t.Assert(root.Rename("b", root, "c"), IsNil)
+
+	fh, err := file.OpenFile()
+	t.Assert(err, IsNil)
+	data, n, err := fh.ReadFile(0, 4)
+	t.Assert(err, IsNil)
+	t.Assert(n, Equals, 4)
+	t.Assert(string(data[0]), Equals, "data")
+	fh.Release()
+	t.Assert(store.readCalls(), DeepEquals, []string{"a", "b"})
+
+	store.mu.Lock()
+	store.onRename = nil
+	store.mu.Unlock()
+	close(answer)
+	waitUntilSettled(t, fs, file)
+	t.Assert(store.keys(), DeepEquals, []string{"c"})
+	assertSettledAt(t, fs, file, "c")
+}
+
+func (s *InstantRenameTest) TestListingSeesBothNamesAsChangingDuringRename(t *C) {
+	store := newRenameStore(map[string]string{"a": "data"})
+	var fs *Goofys
+	var changing [2]int
+	store.onRename = func(call int, commit func() error) error {
+		fs.mu.RLock()
+		changing = [2]int{fs.inflightChanges["a"], fs.inflightChanges["b"]}
+		fs.mu.RUnlock()
+		return commit()
+	}
+	fs = store.mount(t)
+	defer fs.Shutdown()
+
+	file := renameInRoot(t, fs, "a", "b")
+	t.Assert(file.SyncFile(), IsNil)
+
+	t.Assert(changing, Equals, [2]int{1, 1})
 }
