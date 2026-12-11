@@ -13,6 +13,7 @@ func TestV2SignerCanonicalResource(t *testing.T) {
 	cases := []struct {
 		description string
 		url         string
+		opaque      string
 		pathStyle   bool
 		expected    string
 	}{
@@ -58,10 +59,31 @@ func TestV2SignerCanonicalResource(t *testing.T) {
 		},
 		// Corner: characters that are easy to get wrong, and subresources.
 		{
-			description: "corner: virtual-hosted plus sign is escaped",
+			description: "corner: virtual-hosted literal plus is preserved",
 			url:         "https://mybucket.s3.example.com/a+b",
 			pathStyle:   false,
+			expected:    "/mybucket/a+b",
+		},
+		{
+			description: "SDK-style escaped plus",
+			url:         "https://mybucket.s3.example.com/a%2Bb",
 			expected:    "/mybucket/a%2Bb",
+		},
+		{
+			description: "preserve escaped slash in RawPath",
+			url:         "https://mybucket.s3.example.com/dir%2ffile",
+			expected:    "/mybucket/dir%2ffile",
+		},
+		{
+			description: "opaque wire path already escaped",
+			url:         "https://mybucket.s3.example.com",
+			opaque:      "//mybucket.s3.example.com/a%20b",
+			expected:    "/mybucket/a%20b",
+		},
+		{
+			description: "virtual-hosted bucket with empty path",
+			url:         "https://mybucket.s3.example.com",
+			expected:    "/mybucket/",
 		},
 		{
 			description: "corner: virtual-hosted non-ASCII key is escaped as UTF-8",
@@ -89,6 +111,7 @@ func TestV2SignerCanonicalResource(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			req.URL.Opaque = tc.opaque
 			v2 := signer{
 				Request:     req,
 				Time:        time.Unix(0, 0),

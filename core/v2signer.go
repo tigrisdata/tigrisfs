@@ -29,7 +29,6 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/credentials"
 	"github.com/aws/aws-sdk-go/aws/request"
-	"github.com/aws/aws-sdk-go/private/protocol/rest"
 )
 
 //var errInvalidMethod = errors.New("v2 signer does not handle HTTP POST")
@@ -120,22 +119,23 @@ func (v2 *signer) Sign() error {
 
 	method := v2.Request.Method
 
-	uri := v2.Request.URL.Opaque
-	if uri != "" {
-		if questionMark := strings.Index(uri, "?"); questionMark != -1 {
-			uri = uri[0:questionMark]
+	// SigV2 signs the encoded request target, including the original spelling
+	// of escapes. The SDK may supply it as an opaque //host/path URL.
+	u := v2.Request.URL
+	path := u.EscapedPath()
+	if u.Opaque != "" {
+		path, _, _ = strings.Cut(u.Opaque, "?")
+		if authority, ok := strings.CutPrefix(path, "//"); ok {
+			_, tail, _ := strings.Cut(authority, "/")
+			path = "/" + tail
 		}
-		uri = "/" + strings.Join(strings.Split(uri, "/")[3:], "/")
-	} else {
-		uri = v2.Request.URL.Path
-	}
-	path := rest.EscapePath(uri, false)
-	if !v2.pathStyle {
-		host := strings.SplitN(v2.Request.URL.Host, ".", 2)[0]
-		path = "/" + host + path
 	}
 	if path == "" {
 		path = "/"
+	}
+	if !v2.pathStyle {
+		host := strings.SplitN(u.Host, ".", 2)[0]
+		path = "/" + host + path
 	}
 
 	// build URL-encoded query keys and values
