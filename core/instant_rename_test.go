@@ -39,6 +39,7 @@ type renameStore struct {
 	renames  []string
 	reads    []string
 	onRename func(call int, commit func() error) error
+	onGet    func(key string)
 }
 
 func newRenameStore(objects map[string]string) *renameStore {
@@ -84,6 +85,12 @@ func (s *renameStore) list(param *ListBlobsInput) (*ListBlobsOutput, error) {
 }
 
 func (s *renameStore) get(param *GetBlobInput) (*GetBlobOutput, error) {
+	s.mu.Lock()
+	onGet := s.onGet
+	s.mu.Unlock()
+	if onGet != nil {
+		onGet(param.Key)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reads = append(s.reads, param.Key)
@@ -535,4 +542,76 @@ func (s *InstantRenameTest) TestReadSkipsAnotherFileAtAnEarlierTarget(t *C) {
 	store.mu.Lock()
 	t.Assert(store.objects["d"], Equals, "data")
 	store.mu.Unlock()
+}
+
+func (s *InstantRenameTest) TestListingOfReplacedFileDoesNotHideWhereRenameLanded(t *C) {
+	store := newRenameStore(map[string]string{"a": "data", "b": "else"})
+	var fs *Goofys
+	var file *Inode
+	store.onRename = func(call int, commit func() error) error {
+		if call != 1 {
+			return commit()
+		}
+		store.mu.Lock()
+		replaced, _ := store.item("b")
+		store.mu.Unlock()
+		file.SetFromBlobItem(&replaced)
+		if err := commit(); err != nil {
+			return err
+		}
+		return syscall.EIO
+	}
+	fs = store.mount(t)
+	defer fs.Shutdown()
+
+	var err error
+	file, err = fs.LookupPath("a")
+	t.Assert(err, IsNil)
+	_, err = fs.LookupPath("b")
+	t.Assert(err, IsNil)
+	root := rootOf(fs)
+	t.Assert(root.Rename("a", root, "b"), IsNil)
+
+	assertSettledAt(t, fs, file, "b")
+	t.Assert(store.renameCalls(), DeepEquals, []string{"a -> b", "a -> b"})
+	store.mu.Lock()
+	t.Assert(store.objects["b"], Equals, "data")
+	store.mu.Unlock()
+}
+
+func (s *InstantRenameTest) TestReadFollowsObjectThatMovesWhileBeingRead(t *C) {
+	store := newRenameStore(map[string]string{"a": "data"})
+	committed, answer := store.holdAnswerAfterCommit()
+	fs := store.mount(t)
+	defer fs.Shutdown()
+
+	file := renameInRoot(t, fs, "a", "b")
+	<-committed
+	root := rootOf(fs)
+	t.Assert(root.Rename("b", root, "c"), IsNil)
+	moved := false
+	store.mu.Lock()
+	store.onGet = func(key string) {
+		if key == "b" && !moved {
+			moved = true
+			_ = store.move("b", "c")
+		}
+	}
+	store.mu.Unlock()
+
+	fh, err := file.OpenFile()
+	t.Assert(err, IsNil)
+	data, n, err := fh.ReadFile(0, 4)
+	t.Assert(err, IsNil)
+	t.Assert(n, Equals, 4)
+	t.Assert(string(data[0]), Equals, "data")
+	fh.Release()
+	t.Assert(store.readCalls(), DeepEquals, []string{"a", "b", "c"})
+
+	store.mu.Lock()
+	store.onRename = nil
+	store.mu.Unlock()
+	close(answer)
+	assertSettledAt(t, fs, file, "c")
+	t.Assert(store.keys(), DeepEquals, []string{"c"})
 }

@@ -404,15 +404,7 @@ func (inode *Inode) retryRead(cloud StorageBackend, key string, offset, size uin
 			return err
 		})
 	}
-	err = readFrom(key)
-	inode.mu.Lock()
-	fallback := inode.fallbackAfterRename(key, err)
-	inode.mu.Unlock()
-	if movedKey, _, findErr := fallback.find(inode.fs.flags, cloud); findErr != nil {
-		err = findErr
-	} else if movedKey != "" {
-		err = readFrom(movedKey)
-	}
+	err = inode.readWhereRenamePutIt(cloud, key, readFrom(key), readFrom)
 	if allocated != int64(size) {
 		err1 := inode.fs.bufferPool.Use(int64(allocated)-int64(size), true)
 		if err1 != nil {
@@ -427,6 +419,26 @@ func (inode *Inode) retryRead(cloud StorageBackend, key string, offset, size uin
 	if err != nil {
 		inode.readCond.Broadcast()
 	}
+}
+
+const renameFallbackPasses = 3
+
+func (inode *Inode) readWhereRenamePutIt(cloud StorageBackend, usedKey string, err error, readFrom func(string) error) error {
+	for range renameFallbackPasses {
+		inode.mu.Lock()
+		fallback := inode.fallbackAfterRename(usedKey, err)
+		inode.mu.Unlock()
+		movedKey, _, findErr := fallback.find(inode.fs.flags, cloud)
+		if findErr != nil {
+			return findErr
+		}
+		if movedKey == "" {
+			return err
+		}
+		usedKey = movedKey
+		err = readFrom(movedKey)
+	}
+	return err
 }
 
 func (inode *Inode) sendRead(cloud StorageBackend, key string, offset, size uint64) (allocated int64, totalDone uint64, err error) {
@@ -833,8 +845,7 @@ type renameAttempt struct {
 	source renameTarget
 	target renameTarget
 	tried  []renameTarget
-	etag   string
-	size   uint64
+	object objectIdentity
 	isDir  bool
 }
 
@@ -847,8 +858,7 @@ func (inode *Inode) newRenameAttempt() *renameAttempt {
 		cloud:  cloud,
 		source: renameTarget{parent: inode.oldParent, name: inode.oldName},
 		target: renameTarget{parent: inode.Parent, name: inode.Name},
-		etag:   inode.knownETag,
-		size:   inode.knownSize,
+		object: inode.oldObject,
 		isDir:  inode.isDir(),
 	}
 	a.from = a.source.key(a.isDir)
@@ -936,7 +946,11 @@ func (a *renameAttempt) holdsObject(place renameTarget) (bool, error) {
 		}
 		return false, err
 	}
-	return objectIdentity{etag: a.etag, size: a.size}.matches(head), nil
+	return a.object.matches(head), nil
+}
+
+func (inode *Inode) knownObject() objectIdentity {
+	return objectIdentity{etag: inode.knownETag, size: inode.knownSize}
 }
 
 type objectIdentity struct {
@@ -1082,7 +1096,7 @@ type renameFallback struct {
 }
 
 func (inode *Inode) fallbackAfterRename(usedKey string, err error) renameFallback {
-	fallback := renameFallback{object: objectIdentity{etag: inode.knownETag, size: inode.knownSize}}
+	fallback := renameFallback{object: inode.oldObject}
 	if err == nil || inode.isDir() || mapAwsError(err) != syscall.ENOENT {
 		return fallback
 	}
@@ -2172,6 +2186,9 @@ func (inode *Inode) updateFromFlush(size uint64, etag *string, lastModified *tim
 	inode.knownSize = size
 	if etag != nil {
 		inode.knownETag = *etag
+	}
+	if inode.oldParent != nil {
+		inode.oldObject = inode.knownObject()
 	}
 	inode.SetAttrTime(time.Now())
 }

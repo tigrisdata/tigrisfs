@@ -1920,6 +1920,7 @@ func renameInCache(fromInode *Inode, newParent *Inode, to string) {
 		}
 		fromInode.oldParent = parent
 		fromInode.oldName = fromInode.Name
+		fromInode.oldObject = fromInode.knownObject()
 	}
 	if newParent.dir.DeletedChildren != nil &&
 		newParent.dir.DeletedChildren[to] == fromInode {

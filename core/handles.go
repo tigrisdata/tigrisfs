@@ -124,6 +124,7 @@ type Inode struct {
 	// renamed from: parent, name
 	oldParent *Inode
 	oldName   string
+	oldObject objectIdentity
 	// is already being renamed to the current name
 	renamingTo  bool
 	renameTried []renameTarget
