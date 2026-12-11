@@ -19,6 +19,11 @@ func newHandlesInode(size uint64, usePatch bool) *Inode {
 	inode := &Inode{fs: fs, Name: "file", Parent: parent, CacheState: ST_MODIFIED}
 	inode.buffers.helpers = inode
 	inode.Attributes.Size = size
+	if usePatch {
+		// sendUpload only takes the patch path for an object that already
+		// has a known, non-zero size on the server.
+		inode.knownSize = size
+	}
 	return inode
 }
 
