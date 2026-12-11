@@ -956,6 +956,16 @@ func (inode *Inode) renamedObject() objectIdentity {
 	return inode.oldObject
 }
 
+func (inode *Inode) restoreRenamedObject() {
+	if inode.oldObject.etag == "" {
+		return
+	}
+	inode.knownETag = inode.oldObject.etag
+	if inode.s3Metadata != nil {
+		inode.s3Metadata["etag"] = []byte(inode.oldObject.etag)
+	}
+}
+
 func (inode *Inode) knownObject() objectIdentity {
 	return objectIdentity{etag: inode.knownETag, size: inode.knownSize}
 }
@@ -995,6 +1005,7 @@ func (a *renameAttempt) landedAt(place renameTarget) {
 	a.forgetTriedExcept(place)
 	inode.mu.Lock()
 	inode.renameTried = nil
+	inode.restoreRenamedObject()
 	if inode.Parent == place.parent && inode.Name == place.name {
 		inode.oldParent = nil
 		inode.oldName = ""
@@ -1017,6 +1028,7 @@ func (a *renameAttempt) neverMoved() {
 	a.forgetTriedExcept(a.source)
 	inode.mu.Lock()
 	inode.renameTried = nil
+	inode.restoreRenamedObject()
 	inode.renamingTo = false
 	if inode.Parent == a.source.parent && inode.Name == a.source.name {
 		inode.oldParent = nil

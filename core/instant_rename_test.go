@@ -577,6 +577,10 @@ func (s *InstantRenameTest) TestListingOfReplacedFileDoesNotHideWhereRenameLande
 	store.mu.Lock()
 	t.Assert(store.objects["b"], Equals, "data")
 	store.mu.Unlock()
+	file.mu.Lock()
+	t.Assert(file.knownETag, Equals, `"data"`)
+	t.Assert(string(file.s3Metadata["etag"]), Equals, `"data"`)
+	file.mu.Unlock()
 }
 
 func (s *InstantRenameTest) TestReadFollowsObjectThatMovesWhileBeingRead(t *C) {
