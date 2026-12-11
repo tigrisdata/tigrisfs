@@ -598,6 +598,7 @@ func (s *GoofysTest) TestRenameDirThenForgetNoCloud(t *C) {
 		return backend, nil
 	})
 	t.Assert(err, IsNil)
+	defer s.fs.Shutdown()
 
 	fsint := NewGoofysFuse(s.fs)
 	root := s.getRoot(t)

@@ -39,6 +39,7 @@ func NewTestBackend(init *TestBackend) *TestBackend {
 	t.StorageBackend = init.StorageBackend
 	t.ListBlobsFunc = init.ListBlobsFunc
 	t.HeadBlobFunc = init.HeadBlobFunc
+	t.PutBlobFunc = init.PutBlobFunc
 	t.MultipartBlobAddFunc = init.MultipartBlobAddFunc
 	t.MultipartBlobCopyFunc = init.MultipartBlobCopyFunc
 	t.MultipartBlobCommitFunc = init.MultipartBlobCommitFunc
