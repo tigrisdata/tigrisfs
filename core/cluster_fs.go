@@ -217,11 +217,11 @@ func (fs *ClusterFs) releaseFileHandle(handleId fuseops.HandleID) {
 	defer fuseLog.Debugf("<- releaseFileHandle(%v)", handleId)
 
 	fs.Goofys.mu.Lock()
-	defer fs.Goofys.mu.Unlock()
-
 	fh := fs.Goofys.fileHandles[handleId]
-	fh.Release()
 	delete(fs.Goofys.fileHandles, handleId)
+	fs.Goofys.mu.Unlock()
+
+	fh.Release()
 }
 
 // REQUIRED_LOCK(inode.mu)

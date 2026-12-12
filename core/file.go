@@ -633,13 +633,16 @@ func (fh *FileHandle) ReadFile(sOffset int64, sLen int64) (data [][]byte, bytesR
 
 func (fh *FileHandle) Release() {
 	// LookUpInode accesses fileHandles without mutex taken, so use atomics for now
+	fh.inode.mu.Lock()
 	n := atomic.AddInt32(&fh.inode.fileHandles, -1)
 	if n == -1 {
+		fh.inode.mu.Unlock()
 		panic(fmt.Sprintf("Released more file handles than acquired, n = %v", n))
 	}
 	if n == 0 {
 		fh.inode.Parent.addModified(-1)
 	}
+	fh.inode.mu.Unlock()
 	fh.inode.fs.WakeupFlusher()
 }
 
