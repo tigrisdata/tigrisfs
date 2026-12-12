@@ -1000,11 +1000,12 @@ func (inode *Inode) sendStartMultipart() {
 	if inode.isDir() {
 		key += "/"
 	}
+	params := inode.multipartBeginInput(key)
 	inode.IsFlushing += inode.fs.flags.MaxParallelParts
 	atomic.AddInt64(&inode.fs.stats.flushes, 1)
 	atomic.AddInt64(&inode.fs.activeFlushers, 1)
 	go func() {
-		inode.beginMultipartUpload(cloud, key)
+		inode.beginMultipartUpload(cloud, params)
 		inode.IsFlushing -= inode.fs.flags.MaxParallelParts
 		atomic.AddInt64(&inode.fs.activeFlushers, -1)
 		inode.fs.WakeupFlusher()
@@ -1012,19 +1013,29 @@ func (inode *Inode) sendStartMultipart() {
 	}()
 }
 
-func (inode *Inode) beginMultipartUpload(cloud StorageBackend, key string) {
+// multipartBeginInput reads the user metadata, so it must be called with
+// inode.mu held, before the flush goroutine starts.
+//
+// LOCKS_REQUIRED(inode.mu)
+func (inode *Inode) multipartBeginInput(key string) *MultipartBlobBeginInput {
 	params := &MultipartBlobBeginInput{
 		Key:         key,
 		ContentType: inode.fs.flags.GetMimeType(key),
 	}
-	resp, err := cloud.MultipartBlobBegin(params)
-	inode.mu.Lock()
 	if inode.userMetadataDirty != 0 {
 		params.Metadata = escapeMetadata(inode.userMetadata)
 		// userMetadataDirty == 1 indicates that metadata wasn't changed
 		// since the multipart upload was initiated
 		inode.userMetadataDirty = 1
 	}
+	return params
+}
+
+// beginMultipartUpload is called without inode.mu and returns with it held.
+func (inode *Inode) beginMultipartUpload(cloud StorageBackend, params *MultipartBlobBeginInput) {
+	key := params.Key
+	resp, err := cloud.MultipartBlobBegin(params)
+	inode.mu.Lock()
 	inode.recordFlushError(err)
 	if err != nil {
 		fuseLog.Warnf("Failed to initiate multipart upload for %v: %v", key, err)
@@ -1080,7 +1091,7 @@ func (inode *Inode) sendUploadParts(priority int) (bool, bool) {
 			// Don't flush parts with empty ranges UNLESS we're under memory pressure
 			// and tried all parts without empty ranges, because flushing them may be
 			// the only way to free memory
-			if !partNonZero && priority >= 3 {
+			if wantFree && !partNonZero && priority >= 3 {
 				fullyZero = append(fullyZero, partNum)
 			}
 			if wantFree && partNonZero && priority >= 2 {
@@ -1089,28 +1100,20 @@ func (inode *Inode) sendUploadParts(priority int) (bool, bool) {
 			shouldComplete = false
 		} else {
 			shouldComplete = false
-			if inode.goFlushPart(partNum, partOffset, partSize, 1) {
-				initiated = true
-				if inode.flushLimitsExceeded() {
-					return false
-				}
+			inode.goFlushPart(partNum, partOffset, partSize, 1)
+			initiated = true
+			if inode.flushLimitsExceeded() {
+				return false
 			}
 		}
 		return true
 	})
-	if !initiated && len(partlyZero) > 0 {
-		for _, partNum := range partlyZero {
+	if !initiated {
+		parts, partPriority := zeroPartsToFlush(anyEvicted, partlyZero, fullyZero)
+		for _, partNum := range parts {
 			partOffset, partSize := inode.fs.partRange(partNum)
-			initiated = initiated || inode.goFlushPart(partNum, partOffset, partSize, 2)
-			if inode.flushLimitsExceeded() {
-				break
-			}
-		}
-	}
-	if !initiated && anyEvicted && len(fullyZero) > 0 {
-		for _, partNum := range partlyZero {
-			partOffset, partSize := inode.fs.partRange(partNum)
-			initiated = initiated || inode.goFlushPart(partNum, partOffset, partSize, 3)
+			inode.goFlushPart(partNum, partOffset, partSize, partPriority)
+			initiated = true
 			if inode.flushLimitsExceeded() {
 				break
 			}
@@ -1119,8 +1122,22 @@ func (inode *Inode) sendUploadParts(priority int) (bool, bool) {
 	return initiated, shouldComplete
 }
 
+// zeroPartsToFlush picks the parts with empty ranges to flush, and their
+// flush priority, when no regular part could be started: partly zero parts
+// first (2), and only when there are none, fully zero parts (3) if some
+// parts are held back by RMW-evicted buffers.
+func zeroPartsToFlush(anyEvicted bool, partlyZero, fullyZero []uint64) ([]uint64, uint64) {
+	if len(partlyZero) > 0 {
+		return partlyZero, 2
+	}
+	if anyEvicted && len(fullyZero) > 0 {
+		return fullyZero, 3
+	}
+	return nil, 0
+}
+
 // LOCKS_REQUIRED(inode.mu)
-func (inode *Inode) goFlushPart(partNum, partOffset, partSize uint64, priority uint64) bool {
+func (inode *Inode) goFlushPart(partNum, partOffset, partSize uint64, priority uint64) {
 	// Guard part against eviction
 	inode.LockRange(partOffset, partSize, true)
 	inode.IsFlushing++
@@ -1137,7 +1154,6 @@ func (inode *Inode) goFlushPart(partNum, partOffset, partSize uint64, priority u
 		atomic.AddInt64(&inode.fs.activeFlushers, -1)
 		inode.fs.WakeupFlusher()
 	}()
-	return true
 }
 
 func (inode *Inode) uploadedAsMultipart() bool {
@@ -1152,6 +1168,7 @@ func (inode *Inode) uploadMinMultipart() {
 	if inode.isDir() {
 		key += "/"
 	}
+	params := inode.multipartBeginInput(key)
 
 	go func() {
 		defer func() {
@@ -1162,7 +1179,7 @@ func (inode *Inode) uploadMinMultipart() {
 		}()
 
 		atomic.AddInt64(&inode.fs.stats.flushes, 1)
-		inode.beginMultipartUpload(cloud, key)
+		inode.beginMultipartUpload(cloud, params)
 		if inode.mpu == nil {
 			return
 		}
@@ -1201,7 +1218,7 @@ func (inode *Inode) syncFlushPartsUpTo(part uint64) bool {
 
 func (inode *Inode) patchObjectRanges() (initiated bool) {
 	smallFile := inode.Attributes.Size <= inode.fs.flags.SinglePartMB*1024*1024
-	wantFlush := inode.fileHandles == 0 || inode.forceFlush || atomic.LoadInt32(&inode.fs.wantFree) > 0
+	wantFlush := atomic.LoadInt32(&inode.fileHandles) == 0 || inode.forceFlush || atomic.LoadInt32(&inode.fs.wantFree) > 0
 
 	if smallFile {
 		if inode.flushLimitsExceeded() || !wantFlush {
@@ -1624,10 +1641,16 @@ func (inode *Inode) copyUnmodifiedParts(numParts uint64) (err error) {
 		mpu := inode.mpu
 		guard := make(chan int, inode.fs.flags.MaxParallelCopy)
 		var wg sync.WaitGroup
+		// The copy goroutines and this loop share err, so it is only
+		// accessed with errMu held until wg.Wait() returns.
+		var errMu sync.Mutex
 		inode.mu.Unlock()
 		for i := 0; i < len(ranges); i += 3 {
 			guard <- i
-			if err != nil {
+			errMu.Lock()
+			failed := err != nil
+			errMu.Unlock()
+			if failed {
 				break
 			}
 			wg.Add(1)
@@ -1636,7 +1659,9 @@ func (inode *Inode) copyUnmodifiedParts(numParts uint64) (err error) {
 				if inode.mpu == nil {
 					// Upload was canceled (file deleted)
 					inode.mu.Unlock()
+					errMu.Lock()
 					err = syscall.ENOENT
+					errMu.Unlock()
 				} else {
 					inode.mu.Unlock()
 					fuseLog.Debugf("Copying unmodified range %v-%v MB of object %v",
@@ -1651,7 +1676,9 @@ func (inode *Inode) copyUnmodifiedParts(numParts uint64) (err error) {
 					if requestErr != nil {
 						fuseLog.Warnf("Failed to copy unmodified range %v-%v MB of object %v: %v",
 							offset/1024/1024, (offset+size+1024*1024-1)/1024/1024, key, requestErr)
+						errMu.Lock()
 						err = requestErr
+						errMu.Unlock()
 					} else {
 						mpu.Parts[partNum] = resp.PartId
 					}

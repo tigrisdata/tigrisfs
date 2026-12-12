@@ -903,8 +903,8 @@ func (inode *Inode) DumpThis(fn string, withBuffers bool, noLock bool) (children
 
 	dataMap["attrTime"] = inode.AttrTime.Unix()
 	dataMap["expireTime"] = inode.ExpireTime.Unix()
-	if inode.fileHandles != 0 {
-		dataMap["fileHandles"] = inode.fileHandles
+	if n := atomic.LoadInt32(&inode.fileHandles); n != 0 {
+		dataMap["fileHandles"] = n
 	}
 	if inode.oldParent != nil {
 		oldPath := inode.oldName
@@ -930,7 +930,7 @@ func (inode *Inode) DumpThis(fn string, withBuffers bool, noLock bool) (children
 	}
 	dataMap["knownSize"] = inode.knownSize
 	dataMap["knownETag"] = inode.knownETag
-	dataMap["refcnt"] = inode.refcnt
+	dataMap["refcnt"] = atomic.LoadInt64(&inode.refcnt)
 	dataMap["owner"] = inode.owner
 	dataMap["ownerTerm"] = inode.ownerTerm
 	if inode.pauseWriters != 0 {

@@ -18,7 +18,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -35,6 +37,47 @@ import (
 )
 
 var mainLog = log.GetLogger("main")
+
+// dropPrivileges changes to gid and then to uid; a zero id is left alone.
+// The group has to go first: once the process is no longer root it is not
+// allowed to change its group.
+func dropPrivileges(uid, gid int, setuid, setgid func(int) error) error {
+	if gid != 0 {
+		if err := setgid(gid); err != nil {
+			return fmt.Errorf("setgid(%d): %w", gid, err)
+		}
+	}
+	if uid != 0 {
+		if err := setuid(uid); err != nil {
+			return fmt.Errorf("setuid(%d): %w", uid, err)
+		}
+	}
+	return nil
+}
+
+// A mount is ready only after the daemon assumes the requested identity.
+func finishMountStartup(drop func() error, unmount func() error) error {
+	if err := drop(); err != nil {
+		if cleanupErr := unmount(); cleanupErr != nil {
+			return errors.Join(err, fmt.Errorf("unmount after privilege drop failed: %w", cleanupErr))
+		}
+		return err
+	}
+	return nil
+}
+
+// checkArgs reports whether --help was given, and otherwise whether the
+// command line has the bucket and mount point it needs.
+func checkArgs(c *cli.Context) (showHelp bool, err error) {
+	if c.Bool("help") {
+		return true, nil
+	}
+	// We should get two arguments exactly. Otherwise error out.
+	if len(c.Args()) != 2 {
+		return false, fmt.Errorf("%s takes exactly two arguments", c.App.Name)
+	}
+	return false, nil
+}
 
 func registerSIGINTHandler(fs *core.Goofys, mfs core.MountedFS, flags *cfg.FlagStorage) {
 	// Register for SIGINT.
@@ -73,12 +116,13 @@ func main() {
 	var child *os.Process
 
 	app.Action = func(c *cli.Context) (err error) {
-		// We should get two arguments exactly. Otherwise error out.
-		if len(c.Args()) != 2 {
-			_, _ = fmt.Fprintf(
-				os.Stderr,
-				"Error: %s takes exactly two arguments.\n\n",
-				app.Name)
+		showHelp, err := checkArgs(c)
+		if showHelp {
+			mainLog.E(cli.ShowAppHelp(c))
+			return nil
+		}
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "Error: %v.\n\n", err)
 			mainLog.E(cli.ShowAppHelp(c))
 			os.Exit(1)
 		}
@@ -134,17 +178,30 @@ func main() {
 			flags)
 
 		pprof := flags.PProf
-		if pprof == "" && os.Getenv("PPROF") != "" {
+		if pprof == "" {
 			pprof = os.Getenv("PPROF")
 		}
-		if pprof != "" {
-			go func() {
-				addr := pprof
-				if !strings.Contains(addr, ":") {
-					addr = "127.0.0.1:" + addr
-				}
-				mainLog.Println(http.ListenAndServe(addr, nil))
-			}()
+		var profiler net.Listener
+		if err == nil && pprof != "" {
+			if !strings.Contains(pprof, ":") {
+				pprof = "127.0.0.1:" + pprof
+			}
+			// Reserve a privileged port while still root. Serve only once ready.
+			var listenErr error
+			profiler, listenErr = net.Listen("tcp", pprof)
+			mainLog.E(listenErr)
+		}
+		if err == nil {
+			err = finishMountStartup(func() error {
+				return dropPrivileges(flags.Setuid, flags.Setgid, setuid, setgid)
+			}, mfs.Unmount)
+		}
+		if profiler != nil {
+			if err != nil {
+				mainLog.E(profiler.Close())
+			} else {
+				go func() { mainLog.E(http.Serve(profiler, nil)) }()
+			}
 		}
 
 		if err != nil {
@@ -171,14 +228,6 @@ func main() {
 			}
 			// Let the user unmount with Ctrl-C (SIGINT)
 			registerSIGINTHandler(fs, mfs, flags)
-
-			// Drop root privileges
-			if flags.Setuid != 0 {
-				mainLog.E(setuid(flags.Setuid))
-			}
-			if flags.Setgid != 0 {
-				mainLog.E(setgid(flags.Setgid))
-			}
 
 			// Wait for the file system to be unmounted.
 			err = mfs.Join(context.Background())
