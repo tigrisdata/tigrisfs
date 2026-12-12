@@ -1091,7 +1091,7 @@ func (inode *Inode) sendUploadParts(priority int) (bool, bool) {
 			// Don't flush parts with empty ranges UNLESS we're under memory pressure
 			// and tried all parts without empty ranges, because flushing them may be
 			// the only way to free memory
-			if !partNonZero && priority >= 3 {
+			if wantFree && !partNonZero && priority >= 3 {
 				fullyZero = append(fullyZero, partNum)
 			}
 			if wantFree && partNonZero && priority >= 2 {
@@ -1100,28 +1100,20 @@ func (inode *Inode) sendUploadParts(priority int) (bool, bool) {
 			shouldComplete = false
 		} else {
 			shouldComplete = false
-			if inode.goFlushPart(partNum, partOffset, partSize, 1) {
-				initiated = true
-				if inode.flushLimitsExceeded() {
-					return false
-				}
+			inode.goFlushPart(partNum, partOffset, partSize, 1)
+			initiated = true
+			if inode.flushLimitsExceeded() {
+				return false
 			}
 		}
 		return true
 	})
-	if !initiated && len(partlyZero) > 0 {
-		for _, partNum := range partlyZero {
+	if !initiated {
+		parts, partPriority := zeroPartsToFlush(anyEvicted, partlyZero, fullyZero)
+		for _, partNum := range parts {
 			partOffset, partSize := inode.fs.partRange(partNum)
-			initiated = initiated || inode.goFlushPart(partNum, partOffset, partSize, 2)
-			if inode.flushLimitsExceeded() {
-				break
-			}
-		}
-	}
-	if !initiated && anyEvicted && len(fullyZero) > 0 {
-		for _, partNum := range partlyZero {
-			partOffset, partSize := inode.fs.partRange(partNum)
-			initiated = initiated || inode.goFlushPart(partNum, partOffset, partSize, 3)
+			inode.goFlushPart(partNum, partOffset, partSize, partPriority)
+			initiated = true
 			if inode.flushLimitsExceeded() {
 				break
 			}
@@ -1130,8 +1122,22 @@ func (inode *Inode) sendUploadParts(priority int) (bool, bool) {
 	return initiated, shouldComplete
 }
 
+// zeroPartsToFlush picks the parts with empty ranges to flush, and their
+// flush priority, when no regular part could be started: partly zero parts
+// first (2), and only when there are none, fully zero parts (3) if some
+// parts are held back by RMW-evicted buffers.
+func zeroPartsToFlush(anyEvicted bool, partlyZero, fullyZero []uint64) ([]uint64, uint64) {
+	if len(partlyZero) > 0 {
+		return partlyZero, 2
+	}
+	if anyEvicted && len(fullyZero) > 0 {
+		return fullyZero, 3
+	}
+	return nil, 0
+}
+
 // LOCKS_REQUIRED(inode.mu)
-func (inode *Inode) goFlushPart(partNum, partOffset, partSize uint64, priority uint64) bool {
+func (inode *Inode) goFlushPart(partNum, partOffset, partSize uint64, priority uint64) {
 	// Guard part against eviction
 	inode.LockRange(partOffset, partSize, true)
 	inode.IsFlushing++
@@ -1148,7 +1154,6 @@ func (inode *Inode) goFlushPart(partNum, partOffset, partSize uint64, priority u
 		atomic.AddInt64(&inode.fs.activeFlushers, -1)
 		inode.fs.WakeupFlusher()
 	}()
-	return true
 }
 
 func (inode *Inode) uploadedAsMultipart() bool {
