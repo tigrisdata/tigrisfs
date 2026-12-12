@@ -557,11 +557,11 @@ func (fs *GoofysFuse) ReleaseFileHandle(
 ) (err error) {
 	fs.mu.Lock()
 	fh := fs.fileHandles[op.Handle]
+	delete(fs.fileHandles, op.Handle)
+	fs.mu.Unlock()
 	fh.Release()
 	atomic.AddInt64(&fs.stats.noops, 1)
 	fuseLog.Debugf("ReleaseFileHandle %v %v %v", fh.inode.FullName(), op.Handle, fh.inode.Id)
-	delete(fs.fileHandles, op.Handle)
-	fs.mu.Unlock()
 
 	if fh.inode.fs.flags.FsyncOnClose {
 		return fh.inode.SyncFile()
