@@ -15,9 +15,12 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -31,16 +34,29 @@ import (
 
 const shortReadObjectSize = 600
 
-func newShortReadTestInode(t *testing.T) (*Inode, *int32) {
+func shortReadObject() []byte {
+	object := make([]byte, shortReadObjectSize)
+	for i := range object {
+		object[i] = byte(i%251) + 1
+	}
+	return object
+}
+
+type shortReadIntercept func(w http.ResponseWriter, r *http.Request, rangedRead int32) bool
+
+func newShortReadTestInode(t *testing.T, intercept shortReadIntercept) (*Inode, *int32) {
 	t.Helper()
 	s3 := &fakeObjectS3{
-		objects: map[string][]byte{"/testbucket/file": make([]byte, shortReadObjectSize)},
+		objects: map[string][]byte{"/testbucket/file": shortReadObject()},
 		uploads: map[string]map[int]fakeS3Part{},
 	}
 	var rangedReads int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.Header.Get("Range") != "" {
-			atomic.AddInt32(&rangedReads, 1)
+			n := atomic.AddInt32(&rangedReads, 1)
+			if intercept != nil && intercept(w, r, n) {
+				return
+			}
 		}
 		s3.ServeHTTP(w, r)
 	}))
@@ -70,16 +86,58 @@ func newShortReadTestInode(t *testing.T) (*Inode, *int32) {
 	return inode, &rangedReads
 }
 
-func readFromServer(inode *Inode, size uint64) error {
-	cloud, key := inode.cloud()
+func dropBodyOfFirstRead(w http.ResponseWriter, r *http.Request, rangedRead int32) bool {
+	if rangedRead != 1 {
+		return false
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(shortReadObjectSize))
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", shortReadObjectSize-1, shortReadObjectSize))
+	w.WriteHeader(http.StatusPartialContent)
+	_, _ = w.Write(shortReadObject()[:shortReadObjectSize/2])
+	w.(http.Flusher).Flush()
+	panic(http.ErrAbortHandler)
+}
+
+type noLengthBackend struct {
+	StorageBackend
+}
+
+func (b noLengthBackend) GetBlob(param *GetBlobInput) (*GetBlobOutput, error) {
+	out, err := b.StorageBackend.GetBlob(param)
+	if out != nil {
+		out.Size = 0
+	}
+	return out, err
+}
+
+func readFromBackend(inode *Inode, cloud StorageBackend, size uint64) error {
+	_, key := inode.cloud()
 	inode.retryRead(cloud, key, 0, size, true)
 	inode.mu.Lock()
 	defer inode.mu.Unlock()
 	return inode.readError
 }
 
+func assertWholeObjectCached(t *testing.T, inode *Inode) {
+	t.Helper()
+	inode.mu.Lock()
+	defer inode.mu.Unlock()
+	data, _, err := inode.buffers.GetData(0, shortReadObjectSize, false)
+	if err != nil {
+		t.Fatalf("data of the whole object is not cached: %v", err)
+	}
+	if cached := bytes.Join(data, nil); !bytes.Equal(cached, shortReadObject()) {
+		t.Fatalf("cached data differs from the object: got %v bytes", len(cached))
+	}
+}
+
+func readFromServer(inode *Inode, size uint64) error {
+	cloud, _ := inode.cloud()
+	return readFromBackend(inode, cloud, size)
+}
+
 func TestReadPastObjectEndIsNotRetried(t *testing.T) {
-	inode, rangedReads := newShortReadTestInode(t)
+	inode, rangedReads := newShortReadTestInode(t, nil)
 
 	err := readFromServer(inode, 2*shortReadObjectSize)
 
@@ -92,7 +150,7 @@ func TestReadPastObjectEndIsNotRetried(t *testing.T) {
 }
 
 func TestReadWithinObjectStillSucceeds(t *testing.T) {
-	inode, rangedReads := newShortReadTestInode(t)
+	inode, rangedReads := newShortReadTestInode(t, nil)
 
 	err := readFromServer(inode, shortReadObjectSize)
 
@@ -102,10 +160,34 @@ func TestReadWithinObjectStillSucceeds(t *testing.T) {
 	if n := atomic.LoadInt32(rangedReads); n != 1 {
 		t.Fatalf("read of the whole object was sent %v times, want 1", n)
 	}
-	inode.mu.Lock()
-	_, _, err = inode.buffers.GetData(0, shortReadObjectSize, false)
-	inode.mu.Unlock()
+	assertWholeObjectCached(t, inode)
+}
+
+func TestReadWithDroppedBodyIsRetried(t *testing.T) {
+	inode, rangedReads := newShortReadTestInode(t, dropBodyOfFirstRead)
+
+	err := readFromServer(inode, shortReadObjectSize)
+
 	if err != nil {
-		t.Fatalf("data of the whole object is not cached: %v", err)
+		t.Fatalf("read after a dropped body returned %v", err)
 	}
+	if n := atomic.LoadInt32(rangedReads); n != 2 {
+		t.Fatalf("read after a dropped body was sent %v times, want 2", n)
+	}
+	assertWholeObjectCached(t, inode)
+}
+
+func TestReadFromBackendWithoutLengthStillSucceeds(t *testing.T) {
+	inode, rangedReads := newShortReadTestInode(t, nil)
+	cloud, _ := inode.cloud()
+
+	err := readFromBackend(inode, noLengthBackend{cloud}, shortReadObjectSize)
+
+	if err != nil {
+		t.Fatalf("read from a backend that reports no length returned %v", err)
+	}
+	if n := atomic.LoadInt32(rangedReads); n != 1 {
+		t.Fatalf("read from a backend that reports no length was sent %v times, want 1", n)
+	}
+	assertWholeObjectCached(t, inode)
 }
