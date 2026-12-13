@@ -415,6 +415,10 @@ func (inode *Inode) retryRead(cloud StorageBackend, key string, offset, size uin
 	}
 }
 
+func servedLessThanRequested(resp *GetBlobOutput, size uint64) bool {
+	return resp.Size > 0 && resp.Size < size
+}
+
 func (inode *Inode) sendRead(cloud StorageBackend, key string, offset, size uint64) (allocated int64, totalDone uint64, err error) {
 	resp, err := cloud.GetBlob(&GetBlobInput{
 		Key:   key,
@@ -423,6 +427,10 @@ func (inode *Inode) sendRead(cloud StorageBackend, key string, offset, size uint
 	})
 	if err != nil {
 		return 0, 0, err
+	}
+	if servedLessThanRequested(resp, size) {
+		_ = resp.Body.Close()
+		return 0, 0, syscall.ERANGE
 	}
 	for size > 0 {
 		// Read the result in smaller parts so parallelism can be utilized better
