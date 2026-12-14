@@ -38,6 +38,12 @@ var (
 
 var flagCategories map[string]string
 
+// The user and group of this process. Tests replace them.
+var (
+	processUID = syscall.Getuid
+	processGID = syscall.Getgid
+)
+
 // Set up custom help text for goofys; in particular the usage section.
 func filterCategory(flags []cli.Flag, category string) (ret []cli.Flag) {
 	for _, f := range flags {
@@ -138,13 +144,15 @@ MISC OPTIONS:
 		cli.IntFlag{
 			Name:  "setuid",
 			Value: uid,
-			Usage: "Drop root privileges and change to this user ID (defaults to --uid).",
+			Usage: "Drop root privileges and change to this user ID (defaults to --uid)." +
+				" The mount fails if the change is not permitted. 0 keeps the current user.",
 		},
 
 		cli.IntFlag{
 			Name:  "setgid",
 			Value: gid,
-			Usage: "Drop root group and change to this group ID (defaults to --gid).",
+			Usage: "Drop root group and change to this group ID (defaults to --gid)." +
+				" The mount fails if the change is not permitted. 0 keeps the current group.",
 		},
 
 		cli.BoolFlag{
@@ -1034,10 +1042,15 @@ func PopulateFlags(c *cli.Context) (ret *FlagStorage) {
 		}
 	}
 
-	if syscall.Getuid() == 0 && !c.IsSet("setuid") && flags.Uid != 0 {
+	// --uid and --gid stand in for --setuid and --setgid, but only where the
+	// change can work: a process that is not root may not switch its user or
+	// group. Testing the group alone made a non-root process in the root group
+	// ask for a group change it cannot make, and the mount failed to start.
+	root := processUID() == 0
+	if root && !c.IsSet("setuid") && flags.Uid != 0 {
 		flags.Setuid = int(flags.Uid)
 	}
-	if syscall.Getgid() == 0 && !c.IsSet("setgid") && flags.Gid != 0 {
+	if root && processGID() == 0 && !c.IsSet("setgid") && flags.Gid != 0 {
 		flags.Setgid = int(flags.Gid)
 	}
 

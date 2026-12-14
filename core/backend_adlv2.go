@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -61,6 +62,7 @@ type ADLv2MultipartBlobCommitInput struct {
 	Size           uint64
 	ContentType    string
 	RenewLeaseStop chan bool
+	stopRenewal    func()
 }
 
 func IsADLv2Endpoint(endpoint string) bool {
@@ -731,7 +733,7 @@ func (s *ADLv2) PatchBlob(param *PatchBlobInput) (*PatchBlobOutput, error) {
 // lease, replace the object, then release the lease
 func (b *ADLv2) MultipartBlobBegin(param *MultipartBlobBeginInput) (*MultipartBlobCommitInput, error) {
 	leaseId := uuid.New().String()
-	err := b.lease(adl2.Acquire, param.Key, leaseId, 60, "")
+	err := b.lease(context.Background(), adl2.Acquire, param.Key, leaseId, 60, "")
 	if err == syscall.ENOENT {
 		// the file didn't exist, we will create the file
 		// first and then acquire the lease
@@ -740,7 +742,7 @@ func (b *ADLv2) MultipartBlobBegin(param *MultipartBlobBeginInput) (*MultipartBl
 			return nil, err
 		}
 
-		err = b.lease(adl2.Acquire, param.Key, leaseId, 60,
+		err = b.lease(context.Background(), adl2.Acquire, param.Key, leaseId, 60,
 			create.Response.Header.Get("ETag"))
 		if err != nil {
 			return nil, err
@@ -752,7 +754,7 @@ func (b *ADLv2) MultipartBlobBegin(param *MultipartBlobBeginInput) (*MultipartBl
 
 		defer func() {
 			if err != nil {
-				err2 := b.lease(adl2.Release, param.Key, leaseId, 0, "")
+				err2 := b.lease(context.Background(), adl2.Release, param.Key, leaseId, 0, "")
 				if err2 != nil {
 					adl2Log.Error().Err(err2).Msgf("Unable to release lease for %v", param.Key)
 				}
@@ -771,15 +773,18 @@ func (b *ADLv2) MultipartBlobBegin(param *MultipartBlobBeginInput) (*MultipartBl
 		RenewLeaseStop: make(chan bool, 1),
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	commitData.stopRenewal = sync.OnceFunc(func() {
+		close(commitData.RenewLeaseStop)
+		cancel() // interrupt a renewal already waiting on Azure
+		<-done
+	})
 	go func() {
-		for {
-			select {
-			case <-commitData.RenewLeaseStop:
-				break
-			case <-time.After(30 * time.Second):
-				b.lease(adl2.Renew, param.Key, leaseId, 60, "")
-			}
-		}
+		defer close(done)
+		renewLease(commitData.RenewLeaseStop, 30*time.Second, func() {
+			b.lease(ctx, adl2.Renew, param.Key, leaseId, 60, "")
+		})
 	}()
 
 	return &MultipartBlobCommitInput{
@@ -790,7 +795,20 @@ func (b *ADLv2) MultipartBlobBegin(param *MultipartBlobBeginInput) (*MultipartBl
 	}, nil
 }
 
-func (b *ADLv2) lease(action adl2.PathLeaseAction, key string, leaseId string, durationSec int32,
+// renewLease calls renew every interval until stop receives a value or is
+// closed.
+func renewLease(stop <-chan bool, interval time.Duration, renew func()) {
+	for {
+		select {
+		case <-stop:
+			return
+		case <-time.After(interval):
+			renew()
+		}
+	}
+}
+
+func (b *ADLv2) lease(ctx context.Context, action adl2.PathLeaseAction, key string, leaseId string, durationSec int32,
 	ifMatch string,
 ) error {
 	var proposeLeaseId string
@@ -806,7 +824,7 @@ func (b *ADLv2) lease(action adl2.PathLeaseAction, key string, leaseId string, d
 		duration = &durationSec
 	}
 
-	res, err := b.client.Lease(context.TODO(), action, b.bucket, key,
+	res, err := b.client.Lease(ctx, action, b.bucket, key,
 		duration, nil, prevLeaseId, proposeLeaseId, ifMatch, "", "", "", "", nil, "")
 	if err != nil {
 		err = mapADLv2Error(res.Response, err, false)
@@ -840,8 +858,11 @@ func (b *ADLv2) MultipartBlobCopy(param *MultipartBlobCopyInput) (*MultipartBlob
 }
 
 func (b *ADLv2) MultipartBlobAbort(param *MultipartBlobCommitInput) (*MultipartBlobAbortOutput, error) {
+	if data, ok := param.backendData.(*ADLv2MultipartBlobCommitInput); ok {
+		data.stopRenewal()
+	}
 	if param.UploadId != nil {
-		err := b.lease(adl2.Release, *param.Key, *param.UploadId, 0, "")
+		err := b.lease(context.Background(), adl2.Release, *param.Key, *param.UploadId, 0, "")
 		if err != nil {
 			return nil, err
 		}
@@ -857,13 +878,13 @@ func (b *ADLv2) MultipartBlobCommit(param *MultipartBlobCommitInput) (*Multipart
 	}
 
 	defer func() {
-		commitData.RenewLeaseStop <- true
+		commitData.stopRenewal()
 		leaseId := *param.UploadId
 		// if the commit failed, we don't need to release the
 		// lease during abort
 		param.UploadId = nil
 
-		err2 := b.lease(adl2.Release, *param.Key, leaseId, 0, "")
+		err2 := b.lease(context.Background(), adl2.Release, *param.Key, leaseId, 0, "")
 		if err2 != nil {
 			adl2Log.Error().Err(err2).Msgf("Unable to release lease for %v", *param.Key)
 		}

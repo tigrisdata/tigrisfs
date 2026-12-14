@@ -458,6 +458,10 @@ func (inode *Inode) retryRead(cloud StorageBackend, key string, req *pendingRead
 	}
 }
 
+func servedLessThanRequested(resp *GetBlobOutput, size uint64) bool {
+	return resp.Size > 0 && resp.Size < size
+}
+
 func (inode *Inode) sendRead(cloud StorageBackend, key string, offset, size uint64) (allocated int64, totalDone uint64, err error) {
 	resp, err := cloud.GetBlob(&GetBlobInput{
 		Key:   key,
@@ -466,6 +470,10 @@ func (inode *Inode) sendRead(cloud StorageBackend, key string, offset, size uint
 	})
 	if err != nil {
 		return 0, 0, err
+	}
+	if servedLessThanRequested(resp, size) {
+		_ = resp.Body.Close()
+		return 0, 0, syscall.ERANGE
 	}
 	for size > 0 {
 		// Read the result in smaller parts so parallelism can be utilized better
@@ -676,13 +684,16 @@ func (fh *FileHandle) ReadFile(sOffset int64, sLen int64) (data [][]byte, bytesR
 
 func (fh *FileHandle) Release() {
 	// LookUpInode accesses fileHandles without mutex taken, so use atomics for now
+	fh.inode.mu.Lock()
 	n := atomic.AddInt32(&fh.inode.fileHandles, -1)
 	if n == -1 {
+		fh.inode.mu.Unlock()
 		panic(fmt.Sprintf("Released more file handles than acquired, n = %v", n))
 	}
 	if n == 0 {
 		fh.inode.Parent.addModified(-1)
 	}
+	fh.inode.mu.Unlock()
 	fh.inode.fs.WakeupFlusher()
 }
 
@@ -1134,7 +1145,7 @@ func (inode *Inode) sendUploadParts(priority int) (bool, bool) {
 			// Don't flush parts with empty ranges UNLESS we're under memory pressure
 			// and tried all parts without empty ranges, because flushing them may be
 			// the only way to free memory
-			if !partNonZero && priority >= 3 {
+			if wantFree && !partNonZero && priority >= 3 {
 				fullyZero = append(fullyZero, partNum)
 			}
 			if wantFree && partNonZero && priority >= 2 {
@@ -1143,28 +1154,20 @@ func (inode *Inode) sendUploadParts(priority int) (bool, bool) {
 			shouldComplete = false
 		} else {
 			shouldComplete = false
-			if inode.goFlushPart(partNum, partOffset, partSize, 1) {
-				initiated = true
-				if inode.flushLimitsExceeded() {
-					return false
-				}
+			inode.goFlushPart(partNum, partOffset, partSize, 1)
+			initiated = true
+			if inode.flushLimitsExceeded() {
+				return false
 			}
 		}
 		return true
 	})
-	if !initiated && len(partlyZero) > 0 {
-		for _, partNum := range partlyZero {
+	if !initiated {
+		parts, partPriority := zeroPartsToFlush(anyEvicted, partlyZero, fullyZero)
+		for _, partNum := range parts {
 			partOffset, partSize := inode.fs.partRange(partNum)
-			initiated = initiated || inode.goFlushPart(partNum, partOffset, partSize, 2)
-			if inode.flushLimitsExceeded() {
-				break
-			}
-		}
-	}
-	if !initiated && anyEvicted && len(fullyZero) > 0 {
-		for _, partNum := range partlyZero {
-			partOffset, partSize := inode.fs.partRange(partNum)
-			initiated = initiated || inode.goFlushPart(partNum, partOffset, partSize, 3)
+			inode.goFlushPart(partNum, partOffset, partSize, partPriority)
+			initiated = true
 			if inode.flushLimitsExceeded() {
 				break
 			}
@@ -1173,8 +1176,22 @@ func (inode *Inode) sendUploadParts(priority int) (bool, bool) {
 	return initiated, shouldComplete
 }
 
+// zeroPartsToFlush picks the parts with empty ranges to flush, and their
+// flush priority, when no regular part could be started: partly zero parts
+// first (2), and only when there are none, fully zero parts (3) if some
+// parts are held back by RMW-evicted buffers.
+func zeroPartsToFlush(anyEvicted bool, partlyZero, fullyZero []uint64) ([]uint64, uint64) {
+	if len(partlyZero) > 0 {
+		return partlyZero, 2
+	}
+	if anyEvicted && len(fullyZero) > 0 {
+		return fullyZero, 3
+	}
+	return nil, 0
+}
+
 // LOCKS_REQUIRED(inode.mu)
-func (inode *Inode) goFlushPart(partNum, partOffset, partSize uint64, priority uint64) bool {
+func (inode *Inode) goFlushPart(partNum, partOffset, partSize uint64, priority uint64) {
 	// Guard part against eviction
 	inode.LockRange(partOffset, partSize, true)
 	inode.IsFlushing++
@@ -1191,7 +1208,6 @@ func (inode *Inode) goFlushPart(partNum, partOffset, partSize uint64, priority u
 		atomic.AddInt64(&inode.fs.activeFlushers, -1)
 		inode.fs.WakeupFlusher()
 	}()
-	return true
 }
 
 func (inode *Inode) uploadedAsMultipart() bool {

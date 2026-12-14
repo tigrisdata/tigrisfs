@@ -29,6 +29,10 @@ if [ "$TIMEOUT" != "" ]; then
   TIMEOUT="-test.timeout $TIMEOUT"
 fi
 
+if [ "$T" == "" ]; then
+  CGO_ENABLED=1 go test -race -v $TIMEOUT .
+fi
+
 # run test in `go test` local mode so streaming output works
 cd core
 CGO_ENABLED=1 go test -race -v $TIMEOUT -check.vv $T

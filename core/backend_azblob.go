@@ -217,11 +217,12 @@ func (b *AZBlob) refreshToken() (*azblob.ContainerURL, error) {
 	}
 
 	b.mu.Lock()
+	now := time.Now()
 
 	if b.c == nil {
 		b.mu.Unlock()
 		return b.updateToken()
-	} else if b.tokenExpire.Before(time.Now().UTC()) {
+	} else if !b.tokenExpire.After(now) {
 		// our token totally expired, renew inline before using it
 		b.mu.Unlock()
 		b.tokenRenewGate <- 1
@@ -229,9 +230,10 @@ func (b *AZBlob) refreshToken() (*azblob.ContainerURL, error) {
 
 		b.mu.Lock()
 		// check again, because in the mean time maybe it's renewed
-		if b.tokenExpire.Before(time.Now().UTC()) {
+		if !b.tokenExpire.After(time.Now()) {
+			expire := b.tokenExpire
 			b.mu.Unlock()
-			azbLog.Warn().Msgf("token expired: %v", b.tokenExpire)
+			azbLog.Warn().Msgf("token expired: %v", expire)
 			_, err := b.updateToken()
 			if err != nil {
 				azbLog.Error().Err(err).Msg("Unable to refresh token")
@@ -241,7 +243,7 @@ func (b *AZBlob) refreshToken() (*azblob.ContainerURL, error) {
 			// another concurrent goroutine renewed it for us
 			b.mu.Unlock()
 		}
-	} else if b.tokenExpire.Add(b.tokenRenewBuffer).Before(time.Now().UTC()) {
+	} else if !b.tokenExpire.After(now.Add(b.tokenRenewBuffer)) {
 		b.mu.Unlock()
 		// only allow one token renew at a time
 		select {
@@ -264,9 +266,21 @@ func (b *AZBlob) refreshToken() (*azblob.ContainerURL, error) {
 			azbLog.Info().Msg("token renewal already in progress")
 		}
 	} else {
+		// Common case: the token is valid. b.mu is already held,
+		// so read b.c here instead of locking again below.
+		c := b.c
 		b.mu.Unlock()
+		return c, nil
 	}
-	return b.c, nil
+	return b.currentContainer(), nil
+}
+
+// currentContainer returns b.c. Another goroutine can replace it in
+// updateToken at any time, so it is read with b.mu held.
+func (b *AZBlob) currentContainer() *azblob.ContainerURL {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.c
 }
 
 func parseSasToken(token string) (expire time.Time) {
@@ -653,8 +667,13 @@ func (b *AZBlob) DeleteBlob(param *DeleteBlobInput) (*DeleteBlobOutput, error) {
 
 func (b *AZBlob) DeleteBlobs(param *DeleteBlobsInput) (ret *DeleteBlobsOutput, deleteError error) {
 	var wg sync.WaitGroup
+	// The delete goroutines and the loop below share overallErr, so it is
+	// only accessed with mu held. deleteError is set after wg.Wait().
+	var mu sync.Mutex
+	var overallErr error
 	defer func() {
 		wg.Wait()
+		deleteError = overallErr
 		if deleteError != nil {
 			ret = nil
 		} else {
@@ -676,12 +695,17 @@ func (b *AZBlob) DeleteBlobs(param *DeleteBlobsInput) (ret *DeleteBlobsOutput, d
 			if err != nil {
 				err = mapAZBError(err)
 				if err != syscall.ENOENT {
-					deleteError = err
+					mu.Lock()
+					overallErr = err
+					mu.Unlock()
 				}
 			}
 		}(i)
 
-		if deleteError != nil {
+		mu.Lock()
+		failed := overallErr != nil
+		mu.Unlock()
+		if failed {
 			return
 		}
 	}
