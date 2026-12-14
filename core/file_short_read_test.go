@@ -112,7 +112,9 @@ func (b noLengthBackend) GetBlob(param *GetBlobInput) (*GetBlobOutput, error) {
 
 func readFromBackend(inode *Inode, cloud StorageBackend, size uint64) error {
 	_, key := inode.cloud()
-	inode.retryRead(cloud, key, 0, size, true)
+	req := &pendingRead{Range: Range{End: size}}
+	req.forFlush.Store(true)
+	inode.retryRead(cloud, key, req)
 	inode.mu.Lock()
 	defer inode.mu.Unlock()
 	return inode.readError

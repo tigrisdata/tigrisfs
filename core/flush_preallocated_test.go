@@ -275,6 +275,8 @@ func TestWritePreallocatedFileUnderMemoryPressure(t *testing.T) {
 	flags := cfg.DefaultFlags()
 	flags.Endpoint = server.URL
 	flags.MemoryLimit = memoryLimit
+	// A retry timer must not rescue a missed wake-up before the test deadline.
+	flags.RetryInterval = time.Hour
 	config := (&cfg.S3Config{
 		Region: "us-east-1", RegionSet: true, AccessKey: "test", SecretKey: "test",
 		// Start without probing the bucket
@@ -289,25 +291,6 @@ func TestWritePreallocatedFileUnderMemoryPressure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer fs.Shutdown()
-
-	// A write or a flush that needs memory waits for the next wake-up of the
-	// flusher. On a mount, other activity sends those wake-ups. Here nothing
-	// would once every goroutine is waiting, and the test could get stuck
-	// for that separate reason, so send them from the side.
-	stopWakeups := make(chan struct{})
-	defer close(stopWakeups)
-	go func() {
-		ticker := time.NewTicker(20 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopWakeups:
-				return
-			case <-ticker.C:
-				fs.WakeupFlusher()
-			}
-		}
-	}()
 
 	root := fs.getInodeOrDie(fuseops.RootInodeID)
 	inode, fh, err := root.Create("file")
