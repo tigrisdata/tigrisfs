@@ -44,6 +44,9 @@ type BufferPool struct {
 	gcPrev     uint64
 	gcInterval uint64
 
+	// Reclaim immediately available buffers for reservations that may exceed
+	// the limit. A flush cannot wait for its own I/O to free memory.
+	evictCleanBuffers    func(size int64) int64
 	FreeSomeCleanBuffers func(size int64) (int64, bool)
 }
 
@@ -95,6 +98,10 @@ func (pool *BufferPool) Use(size int64, ignoreMemoryLimit bool) (err error) {
 }
 
 func (pool *BufferPool) UseUnlocked(size int64, ignoreMemoryLimit bool) error {
+	return pool.useUnlocked(size, func() bool { return ignoreMemoryLimit }, pool.FreeSomeCleanBuffers)
+}
+
+func (pool *BufferPool) useUnlocked(size int64, mayExceedLimit func() bool, reclaim func(int64) (int64, bool)) error {
 	if size > 0 {
 		req := atomic.AddUint64(&pool.requested, uint64(size))
 		prev := atomic.LoadUint64(&pool.gcPrev)
@@ -108,14 +115,18 @@ func (pool *BufferPool) UseUnlocked(size int64, ignoreMemoryLimit bool) error {
 	newSize := atomic.AddInt64(&pool.cur, size)
 
 	if size > 0 && newSize > pool.max {
+		if mayExceedLimit() && pool.evictCleanBuffers != nil {
+			pool.evictCleanBuffers(newSize - pool.max)
+			return nil
+		}
 		// Try to free clean buffers, then flush dirty buffers
-		freed, canFreeMoreAsync := pool.FreeSomeCleanBuffers(newSize - pool.max)
+		freed, canFreeMoreAsync := reclaim(newSize - pool.max)
 		bufferLog.Debugf("Freed %v, now: %v/%v", freed, newSize, pool.max)
-		for atomic.LoadInt64(&pool.cur) > pool.max && canFreeMoreAsync && !ignoreMemoryLimit {
-			freed, canFreeMoreAsync = pool.FreeSomeCleanBuffers(atomic.LoadInt64(&pool.cur) - pool.max)
+		for atomic.LoadInt64(&pool.cur) > pool.max && canFreeMoreAsync && !mayExceedLimit() {
+			freed, canFreeMoreAsync = reclaim(atomic.LoadInt64(&pool.cur) - pool.max)
 			bufferLog.Debugf("Freed %v, now: %v/%v", freed, atomic.LoadInt64(&pool.cur), pool.max)
 		}
-		if atomic.LoadInt64(&pool.cur) > pool.max && !ignoreMemoryLimit {
+		if atomic.LoadInt64(&pool.cur) > pool.max && !mayExceedLimit() {
 			debug.FreeOSMemory()
 			pool.recomputeBufferLimit()
 			if atomic.LoadInt64(&pool.cur) > pool.max {
