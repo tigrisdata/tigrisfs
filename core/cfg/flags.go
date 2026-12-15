@@ -277,6 +277,11 @@ MISC OPTIONS:
 			Usage: "Disable content MD5 and SHA256 checksums for performance (default: off)",
 		},
 
+		cli.BoolFlag{
+			Name:  "no-100-continue",
+			Usage: "Disable the Expect: 100-continue header on S3 PUT requests (default: off)",
+		},
+
 		cli.StringFlag{
 			Name:  "list-type",
 			Usage: "Listing type to use: ext-v1 (yandex only), 2 or 1 (default: ext-v1 for yandex, 1 for others)",
@@ -1005,6 +1010,7 @@ func PopulateFlags(c *cli.Context) (ret *FlagStorage) {
 		config.ACL = c.String("acl")
 		config.Subdomain = c.Bool("subdomain")
 		config.NoChecksum = c.Bool("no-checksum")
+		config.No100Continue = c.Bool("no-100-continue")
 		config.UseIAM = c.Bool("iam")
 		config.IAMHeader = c.String("iam-header")
 		config.IAMFlavor = c.String("iam-flavor")

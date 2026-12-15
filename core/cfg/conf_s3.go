@@ -72,6 +72,8 @@ type S3Config struct {
 	NoChecksum bool
 	ListV2     bool
 
+	No100Continue bool
+
 	EnableSpecials bool
 
 	Subdomain bool
@@ -150,6 +152,9 @@ func (c *S3Config) ToAwsConfig(flags *FlagStorage) (*aws.Config, error) {
 	})
 	if flags.DebugS3 {
 		awsConfig.LogLevel = aws.LogLevel(aws.LogDebug | aws.LogDebugWithRequestErrors)
+	}
+	if c.No100Continue {
+		awsConfig.S3Disable100Continue = aws.Bool(true)
 	}
 	if c.NoChecksum {
 		awsConfig.S3DisableContentMD5Validation = aws.Bool(true)

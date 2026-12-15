@@ -4,6 +4,8 @@ import (
 	"io"
 	"testing"
 
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/urfave/cli"
 )
 
@@ -110,6 +112,31 @@ func TestOwnerFlagsImplyPrivilegeDrop(t *testing.T) {
 			if flags.Setuid != tc.expectedSetuid || flags.Setgid != tc.expectedSetgid {
 				t.Errorf("Setuid/Setgid = %d/%d, expected %d/%d",
 					flags.Setuid, flags.Setgid, tc.expectedSetuid, tc.expectedSetgid)
+			}
+		})
+	}
+}
+
+func TestS3No100Continue(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"default", nil, false},
+		{"disabled", []string{"--no-100-continue"}, true},
+		{"explicit false", []string{"--no-100-continue=false"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := populateFlagsAs(t, 1000, 1000, tc.args...)
+			config := flags.Backend.(*S3Config)
+			config.Session = &session.Session{}
+			awsConfig, err := config.ToAwsConfig(flags)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := aws.BoolValue(awsConfig.S3Disable100Continue); got != tc.want {
+				t.Fatalf("S3Disable100Continue = %v, want %v", got, tc.want)
 			}
 		})
 	}
