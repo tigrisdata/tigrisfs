@@ -55,6 +55,7 @@ func NewGoofysFuse(fs *Goofys) *GoofysFuse {
 	fsint := &GoofysFuse{
 		Goofys: fs,
 	}
+	fs.evictAfterForget = true
 	fs.NotifyCallback = func(notifications []interface{}) {
 		if fsint.connection != nil {
 			// Notify kernel in a separate thread/goroutine
@@ -310,6 +311,7 @@ func (fs *GoofysFuse) ForgetInode(
 	// Forget requests are allowed for expired inodes which were dropped from memory
 	if inode != nil {
 		inode.mu.Lock()
+		atomic.StoreInt32(&inode.forgetAsked, 0)
 		inode.DeRef(int64(op.N))
 		inode.mu.Unlock()
 	}

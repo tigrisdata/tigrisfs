@@ -106,6 +106,7 @@ type Inode struct {
 	dir *DirInodeData
 
 	fileHandles  int32
+	forgetAsked  int32
 	lastWriteEnd uint64
 
 	// cached/buffered data
@@ -372,6 +373,10 @@ func (inode *Inode) ToDir() {
 func (inode *Inode) Ref() {
 	res := atomic.AddInt64(&inode.refcnt, 1)
 	inode.logFuse("Ref", res)
+}
+
+func (inode *Inode) kernelRefs() int64 {
+	return atomic.LoadInt64(&inode.refcnt) - 1
 }
 
 // LOCKS_REQUIRED(inode.mu)

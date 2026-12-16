@@ -371,6 +371,14 @@ MISC OPTIONS:
 		},
 
 		cli.IntFlag{
+			Name: "dir-entry-limit",
+			Usage: "Maximum expired directories to keep in memory while the kernel still references them," +
+				" on top of --entry-limit. Above it the kernel is asked to drop such directories, and" +
+				" getcwd() fails in one that a process still uses (1 entry uses ~1 KB of memory)",
+			Value: 100000,
+		},
+
+		cli.IntFlag{
 			Name:  "gc-interval",
 			Usage: "Force garbage collection after this amount of data buffer allocations (in MB)",
 			Value: 250,
@@ -901,6 +909,7 @@ func PopulateFlags(c *cli.Context) (ret *FlagStorage) {
 		// Tuning,
 		MemoryLimit:         uint64(1024 * 1024 * c.Int("memory-limit")),
 		EntryLimit:          c.Int("entry-limit"),
+		DirEntryLimit:       c.Int("dir-entry-limit"),
 		GCInterval:          uint64(1024 * 1024 * c.Int("gc-interval")),
 		Cheap:               c.Bool("cheap"),
 		ExplicitDir:         c.Bool("no-implicit-dir"),
@@ -1124,6 +1133,7 @@ func DefaultFlags() *FlagStorage {
 		Backend:             (&S3Config{}).Init(),
 		MemoryLimit:         1000 * 1024 * 1024,
 		EntryLimit:          100000,
+		DirEntryLimit:       100000,
 		GCInterval:          250 * 1024 * 1024,
 		MaxFlushers:         16,
 		MaxParallelParts:    8,
