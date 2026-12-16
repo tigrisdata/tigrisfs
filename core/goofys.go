@@ -745,8 +745,20 @@ func anyFlushInFlight(priorities []int64, upTo int) bool {
 
 type heldEntry struct {
 	inode  *Inode
-	parent fuseops.InodeID
+	parent *Inode
 	name   string
+}
+
+func (held *heldEntry) markAsked() (notification *fuseops.NotifyInvalEntry) {
+	if !held.parent.mu.TryLock() {
+		return nil
+	}
+	defer held.parent.mu.Unlock()
+	if held.parent.findChildUnlocked(held.name) != held.inode ||
+		!atomic.CompareAndSwapInt32(&held.inode.forgetAsked, 0, 1) {
+		return nil
+	}
+	return &fuseops.NotifyInvalEntry{Parent: held.parent.Id, Name: held.name}
 }
 
 type evictPass struct {
@@ -802,7 +814,7 @@ func (fs *Goofys) evictOrHold(id fuseops.InodeID) (evicted bool, held *heldEntry
 	}
 	found := tmpParent.findChildUnlocked(childTmp.Name)
 	if found == childTmp && fs.evictAfterForget && childTmp.kernelRefs() > 0 {
-		held = &heldEntry{inode: childTmp, parent: tmpParent.Id, name: childTmp.Name}
+		held = &heldEntry{inode: childTmp, parent: tmpParent, name: childTmp.Name}
 		childTmp.mu.Unlock()
 		tmpParent.mu.Unlock()
 		return false, held
@@ -829,11 +841,8 @@ func (fs *Goofys) evictOrHold(id fuseops.InodeID) (evicted bool, held *heldEntry
 func (fs *Goofys) askKernelToForget(entries []*heldEntry) {
 	var notifications []interface{}
 	for _, held := range entries {
-		if atomic.CompareAndSwapInt32(&held.inode.forgetAsked, 0, 1) {
-			notifications = append(notifications, &fuseops.NotifyInvalEntry{
-				Parent: held.parent,
-				Name:   held.name,
-			})
+		if notification := held.markAsked(); notification != nil {
+			notifications = append(notifications, notification)
 		}
 	}
 	if len(notifications) > 0 && fs.NotifyCallback != nil {
@@ -870,7 +879,7 @@ func (fs *Goofys) trimHeldDirs(pass *evictPass) {
 			notAsked = append(notAsked, held)
 		}
 	}
-	excess := len(notAsked) - fs.flags.DirEntryLimit
+	excess := len(notAsked) - max(fs.flags.DirEntryLimit, 0)
 	if excess > 0 {
 		fs.askKernelToForget(notAsked[:excess])
 	}

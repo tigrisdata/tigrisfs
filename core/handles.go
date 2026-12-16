@@ -372,6 +372,7 @@ func (inode *Inode) ToDir() {
 
 func (inode *Inode) Ref() {
 	res := atomic.AddInt64(&inode.refcnt, 1)
+	atomic.StoreInt32(&inode.forgetAsked, 0)
 	inode.logFuse("Ref", res)
 }
 

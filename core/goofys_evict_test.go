@@ -145,9 +145,73 @@ func (s *EvictorTest) TestKernelHeldFileIsAskedAgainAfterNewLookup(t *C) {
 	t.Assert(s.goofys.EvictEntry(file.Id), Equals, false)
 
 	file.Ref()
+	t.Assert(s.goofys.EvictEntry(file.Id), Equals, false)
+	t.Assert(s.invalidated, DeepEquals, []string{"file", "file"})
+}
+
+func (s *EvictorTest) TestKernelHeldFileIsAskedAgainAfterPartialForget(t *C) {
+	file := addKernelHeldInode(s.goofys, "file", false)
+	file.Ref()
+	t.Assert(s.goofys.EvictEntry(file.Id), Equals, false)
+
 	s.forget(t, file)
 	t.Assert(s.goofys.EvictEntry(file.Id), Equals, false)
 	t.Assert(s.invalidated, DeepEquals, []string{"file", "file"})
+}
+
+func renameInTestCache(inode *Inode, name string) {
+	parent := inode.Parent
+	parent.mu.Lock()
+	inode.mu.Lock()
+	inode.Ref()
+	parent.removeChildUnlocked(inode)
+	inode.Name = name
+	parent.insertChildUnlocked(inode)
+	inode.DeRef(1)
+	inode.mu.Unlock()
+	parent.mu.Unlock()
+}
+
+func (s *EvictorTest) TestFileRenamedBeforeTheRequestIsAskedAtItsNewName(t *C) {
+	file := addKernelHeldInode(s.goofys, "file", false)
+	_, held := s.goofys.evictOrHold(file.Id)
+	t.Assert(held, NotNil)
+
+	renameInTestCache(file, "renamed")
+	s.goofys.askKernelToForget([]*heldEntry{held})
+	t.Assert(s.invalidated, HasLen, 0)
+
+	t.Assert(s.goofys.EvictEntry(file.Id), Equals, false)
+	t.Assert(s.invalidated, DeepEquals, []string{"renamed"})
+}
+
+func (s *EvictorTest) TestFileRenamedAfterTheRequestIsAskedAgain(t *C) {
+	file := addKernelHeldInode(s.goofys, "file", false)
+	t.Assert(s.goofys.EvictEntry(file.Id), Equals, false)
+
+	renameInTestCache(file, "renamed")
+	t.Assert(s.goofys.EvictEntry(file.Id), Equals, false)
+	t.Assert(s.invalidated, DeepEquals, []string{"file", "renamed"})
+}
+
+func (s *EvictorTest) TestEntryThatReplacedAHeldOneIsNotInvalidated(t *C) {
+	dir := addKernelHeldInode(s.goofys, "dir", true)
+	_, held := s.goofys.evictOrHold(dir.Id)
+	t.Assert(held, NotNil)
+
+	renameInTestCache(dir, "moved")
+	addKernelHeldInode(s.goofys, "dir", true)
+	s.goofys.askKernelToForget([]*heldEntry{held})
+	t.Assert(s.invalidated, HasLen, 0)
+}
+
+func (s *EvictorTest) TestNegativeDirLimitInvalidatesEveryHeldDir(t *C) {
+	s.remountWithDirLimit(t, -1)
+	a := addKernelHeldInode(s.goofys, "a", true)
+	b := addKernelHeldInode(s.goofys, "b", true)
+
+	t.Assert(s.runPass(a, b), Equals, 0)
+	t.Assert(s.invalidated, HasLen, 2)
 }
 
 func (s *EvictorTest) TestKernelHeldDirStaysUsable(t *C) {
