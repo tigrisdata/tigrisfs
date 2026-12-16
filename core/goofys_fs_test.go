@@ -634,6 +634,108 @@ func (s *GoofysTest) TestRenameDirThenForgetNoCloud(t *C) {
 	t.Assert(err, IsNil)
 }
 
+type putRecorder struct {
+	puts chan string
+}
+
+func newPutRecorder() *putRecorder {
+	return &putRecorder{puts: make(chan string, 64)}
+}
+
+func (r *putRecorder) put(param *PutBlobInput) (*PutBlobOutput, error) {
+	r.puts <- param.Key
+	return &PutBlobOutput{ETag: PString("\"etag\""), LastModified: PTime(time.Now())}, nil
+}
+
+func (r *putRecorder) waitForPuts(timeout time.Duration, keys ...string) bool {
+	missing := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		missing[key] = true
+	}
+	deadline := time.After(timeout)
+	for len(missing) > 0 {
+		select {
+		case key := <-r.puts:
+			delete(missing, key)
+		case <-deadline:
+			return false
+		}
+	}
+	return true
+}
+
+func (s *GoofysTest) newPutRecordingFs(t *C) (*GoofysFuse, *putRecorder) {
+	flags := cfg.DefaultFlags()
+	flags.StatCacheTTL = time.Minute
+	recorder := newPutRecorder()
+	backend := &TestBackend{
+		err: syscall.ENOSYS,
+		ListBlobsFunc: func(param *ListBlobsInput) (*ListBlobsOutput, error) {
+			return &ListBlobsOutput{}, nil
+		},
+		HeadBlobFunc: func(param *HeadBlobInput) (*HeadBlobOutput, error) {
+			return nil, syscall.ENOENT
+		},
+		PutBlobFunc: recorder.put,
+		DeleteBlobFunc: func(param *DeleteBlobInput) (*DeleteBlobOutput, error) {
+			return &DeleteBlobOutput{}, nil
+		},
+	}
+	s.cloud = backend
+	var err error
+	s.fs, err = newGoofys(context.Background(), "test", flags, func(string, *cfg.FlagStorage) (StorageBackend, error) {
+		return backend, nil
+	})
+	t.Assert(err, IsNil)
+	return NewGoofysFuse(s.fs), recorder
+}
+
+func mkdirInTest(t *C, fsint *GoofysFuse, parent fuseops.InodeID, name string) fuseops.InodeID {
+	op := fuseops.MkDirOp{Parent: parent, Name: name}
+	t.Assert(fsint.MkDir(nil, &op), IsNil)
+	return op.Entry.Child
+}
+
+func renameInTest(t *C, fsint *GoofysFuse, parent fuseops.InodeID, from string, to string) {
+	op := fuseops.RenameOp{OldParent: parent, OldName: from, NewParent: parent, NewName: to}
+	t.Assert(fsint.Rename(nil, &op), IsNil)
+}
+
+func (s *GoofysTest) TestRenameFlushedDirFlushesMarkerNoCloud(t *C) {
+	fsint, recorder := s.newPutRecordingFs(t)
+	defer s.fs.Shutdown()
+	root := s.getRoot(t)
+
+	mkdirInTest(t, fsint, root.Id, "before")
+	t.Assert(recorder.waitForPuts(10*time.Second, "before/"), Equals, true)
+
+	renameInTest(t, fsint, root.Id, "before", "after")
+	t.Assert(recorder.waitForPuts(10*time.Second, "after/"), Equals, true)
+}
+
+func (s *GoofysTest) TestRenameNewDirFlushesMarkerNoCloud(t *C) {
+	fsint, recorder := s.newPutRecordingFs(t)
+	defer s.fs.Shutdown()
+	root := s.getRoot(t)
+
+	mkdirInTest(t, fsint, root.Id, "before")
+	renameInTest(t, fsint, root.Id, "before", "after")
+	t.Assert(recorder.waitForPuts(10*time.Second, "after/"), Equals, true)
+}
+
+func (s *GoofysTest) TestRenameNestedDirFlushesMarkersNoCloud(t *C) {
+	fsint, recorder := s.newPutRecordingFs(t)
+	defer s.fs.Shutdown()
+	root := s.getRoot(t)
+
+	before := mkdirInTest(t, fsint, root.Id, "before")
+	mkdirInTest(t, fsint, before, "sub")
+	t.Assert(recorder.waitForPuts(10*time.Second, "before/", "before/sub/"), Equals, true)
+
+	renameInTest(t, fsint, root.Id, "before", "after")
+	t.Assert(recorder.waitForPuts(10*time.Second, "after/", "after/sub/"), Equals, true)
+}
+
 func (s *GoofysTest) TestSlurpLookupNoCloud(t *C) {
 	var err error
 
