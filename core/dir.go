@@ -1703,6 +1703,18 @@ func (parent *Inode) RmDir(name string) (err error) {
 	return
 }
 
+func (inode *Inode) isDirty() bool {
+	return inode.CacheState == ST_CREATED || inode.CacheState == ST_DELETED || inode.CacheState == ST_MODIFIED
+}
+
+func (inode *Inode) requeueDirty() {
+	if !inode.isDirty() {
+		return
+	}
+	inode.fs.inodeQueue.Delete(inode.dirtyQueueId)
+	inode.dirtyQueueId = inode.fs.inodeQueue.Add(uint64(inode.Id))
+}
+
 // LOCKS_REQUIRED(inode.mu)
 func (inode *Inode) SetCacheState(state int32) {
 	wasModified := inode.CacheState == ST_CREATED || inode.CacheState == ST_DELETED || inode.CacheState == ST_MODIFIED
@@ -1855,6 +1867,8 @@ func renameRecursive(fromInode *Inode, newParent *Inode, to string) {
 	fs.inodes[newId] = fromInode
 	fs.inodes[oldId] = toDir
 	fs.mu.Unlock()
+	toDir.requeueDirty()
+	fromInode.requeueDirty()
 	// Swap reference counts - the kernel will still send forget ops for the new inode
 	fromRefcnt := atomic.LoadInt64(&fromInode.refcnt)
 	atomic.StoreInt64(&fromInode.refcnt, atomic.LoadInt64(&toDir.refcnt))
