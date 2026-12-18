@@ -119,7 +119,8 @@ type Goofys struct {
 
 	stats OpStats
 
-	NotifyCallback func(notifications []interface{})
+	NotifyCallback   func(notifications []interface{})
+	evictAfterForget bool
 
 	cloud atomic.Pointer[StorageBackend]
 }
@@ -742,7 +743,42 @@ func anyFlushInFlight(priorities []int64, upTo int) bool {
 	return false
 }
 
+type heldEntry struct {
+	inode  *Inode
+	parent *Inode
+	name   string
+}
+
+func (held *heldEntry) markAsked() (notification *fuseops.NotifyInvalEntry) {
+	if !held.parent.mu.TryLock() {
+		return nil
+	}
+	defer held.parent.mu.Unlock()
+	if held.parent.findChildUnlocked(held.name) != held.inode ||
+		!atomic.CompareAndSwapInt32(&held.inode.forgetAsked, 0, 1) {
+		return nil
+	}
+	return &fuseops.NotifyInvalEntry{Parent: held.parent.Id, Name: held.name}
+}
+
+type evictPass struct {
+	seen     map[fuseops.InodeID]bool
+	heldDirs []*heldEntry
+}
+
+func newEvictPass() *evictPass {
+	return &evictPass{seen: make(map[fuseops.InodeID]bool)}
+}
+
 func (fs *Goofys) EvictEntry(id fuseops.InodeID) bool {
+	evicted, held := fs.evictOrHold(id)
+	if held != nil && !held.inode.isDir() {
+		fs.askKernelToForget([]*heldEntry{held})
+	}
+	return evicted
+}
+
+func (fs *Goofys) evictOrHold(id fuseops.InodeID) (evicted bool, held *heldEntry) {
 	fs.mu.RLock()
 	childTmp := fs.inodes[id]
 	fs.mu.RUnlock()
@@ -751,34 +787,38 @@ func (fs *Goofys) EvictEntry(id fuseops.InodeID) bool {
 		atomic.LoadInt32(&childTmp.fileHandles) > 0 ||
 		atomic.LoadInt32(&childTmp.CacheState) > ST_DEAD ||
 		childTmp.isDir() && atomic.LoadInt64(&childTmp.dir.ModifiedChildren) > 0 {
-		return false
+		return false, nil
 	}
 	if !childTmp.mu.TryLock() {
-		return false
+		return false, nil
 	}
-	// We CAN evict inodes which are still referenced by the kernel,
-	// but only if they're expired!
 	if childTmp.ExpireTime.After(time.Now()) {
 		childTmp.mu.Unlock()
-		return false
+		return false, nil
 	}
 	tmpParent := childTmp.Parent
 	// Respect locking order: parent before child, inode before fs
 	childTmp.mu.Unlock()
 	if !tmpParent.mu.TryLock() {
-		return false
+		return false, nil
 	}
 	if !childTmp.mu.TryLock() {
 		tmpParent.mu.Unlock()
-		return false
+		return false, nil
 	}
 	if childTmp.Parent != tmpParent ||
 		atomic.LoadInt32(&tmpParent.fileHandles) > 0 {
 		childTmp.mu.Unlock()
 		tmpParent.mu.Unlock()
-		return false
+		return false, nil
 	}
 	found := tmpParent.findChildUnlocked(childTmp.Name)
+	if found == childTmp && fs.evictAfterForget && childTmp.kernelRefs() > 0 {
+		held = &heldEntry{inode: childTmp, parent: tmpParent, name: childTmp.Name}
+		childTmp.mu.Unlock()
+		tmpParent.mu.Unlock()
+		return false, held
+	}
 	if found == childTmp {
 		tmpParent.removeChildUnlocked(childTmp)
 		// Mark directory listing as unfinished
@@ -795,12 +835,59 @@ func (fs *Goofys) EvictEntry(id fuseops.InodeID) bool {
 	fs.mu.Unlock()
 	childTmp.mu.Unlock()
 	tmpParent.mu.Unlock()
-	return true
+	return true, nil
+}
+
+func (fs *Goofys) askKernelToForget(entries []*heldEntry) {
+	var notifications []interface{}
+	for _, held := range entries {
+		if notification := held.markAsked(); notification != nil {
+			notifications = append(notifications, notification)
+		}
+	}
+	if len(notifications) > 0 && fs.NotifyCallback != nil {
+		fs.NotifyCallback(notifications)
+	}
+}
+
+func (fs *Goofys) evictScanned(scan []fuseops.InodeID, pass *evictPass) (evicted int) {
+	var heldFiles []*heldEntry
+	for _, id := range scan {
+		done, held := fs.evictOrHold(id)
+		if done {
+			evicted++
+			continue
+		}
+		pass.seen[id] = true
+		if held == nil {
+			continue
+		}
+		if held.inode.isDir() {
+			pass.heldDirs = append(pass.heldDirs, held)
+		} else {
+			heldFiles = append(heldFiles, held)
+		}
+	}
+	fs.askKernelToForget(heldFiles)
+	return evicted
+}
+
+func (fs *Goofys) trimHeldDirs(pass *evictPass) {
+	var notAsked []*heldEntry
+	for _, held := range pass.heldDirs {
+		if atomic.LoadInt32(&held.inode.forgetAsked) == 0 {
+			notAsked = append(notAsked, held)
+		}
+	}
+	excess := len(notAsked) - max(fs.flags.DirEntryLimit, 0)
+	if excess > 0 {
+		fs.askKernelToForget(notAsked[:excess])
+	}
 }
 
 func (fs *Goofys) MetaEvictor() {
 	retry := false
-	var seen map[fuseops.InodeID]bool
+	pass := newEvictPass()
 	for atomic.LoadInt32(&fs.shutdown) == 0 {
 		if !retry {
 			select {
@@ -808,7 +895,7 @@ func (fs *Goofys) MetaEvictor() {
 			case <-fs.shutdownCh:
 				return
 			}
-			seen = make(map[fuseops.InodeID]bool)
+			pass = newEvictPass()
 		}
 		// Try to keep the number of cached inodes under control %)
 		fs.mu.RLock()
@@ -830,7 +917,7 @@ func (fs *Goofys) MetaEvictor() {
 		for tm, inodes := range fs.inodesByTime {
 			if tm < expireUnix {
 				for inode := range inodes {
-					if !seen[inode] {
+					if !pass.seen[inode] {
 						scan = append(scan, inode)
 					}
 					if len(scan) >= toEvict {
@@ -843,15 +930,11 @@ func (fs *Goofys) MetaEvictor() {
 			}
 		}
 		fs.mu.RUnlock()
-		evicted := 0
-		for _, id := range scan {
-			if fs.EvictEntry(id) {
-				evicted++
-			} else {
-				seen[id] = true
-			}
-		}
+		evicted := fs.evictScanned(scan, pass)
 		retry = len(scan) >= toEvict && totalInodes > fs.flags.EntryLimit
+		if !retry {
+			fs.trimHeldDirs(pass)
+		}
 		atomic.AddInt64(&fs.stats.evicts, int64(evicted))
 		if len(scan) > 0 {
 			mainLog.Debugf("metadata cache: alive %v, scanned %v, evicted %v", totalInodes, len(scan), evicted)
