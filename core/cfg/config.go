@@ -59,6 +59,7 @@ type FlagStorage struct {
 	// Tuning
 	MemoryLimit         uint64
 	EntryLimit          int
+	DirEntryLimit       int
 	GCInterval          uint64
 	Cheap               bool
 	ExplicitDir         bool

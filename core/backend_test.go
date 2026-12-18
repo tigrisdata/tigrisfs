@@ -23,6 +23,7 @@ type TestBackend struct {
 	StorageBackend
 	ListBlobsFunc           func(param *ListBlobsInput) (*ListBlobsOutput, error)
 	HeadBlobFunc            func(param *HeadBlobInput) (*HeadBlobOutput, error)
+	DeleteBlobFunc          func(param *DeleteBlobInput) (*DeleteBlobOutput, error)
 	PutBlobFunc             func(param *PutBlobInput) (*PutBlobOutput, error)
 	MultipartBlobAddFunc    func(param *MultipartBlobAddInput) (*MultipartBlobAddOutput, error)
 	MultipartBlobCopyFunc   func(param *MultipartBlobCopyInput) (*MultipartBlobCopyOutput, error)
@@ -39,6 +40,7 @@ func NewTestBackend(init *TestBackend) *TestBackend {
 	t.StorageBackend = init.StorageBackend
 	t.ListBlobsFunc = init.ListBlobsFunc
 	t.HeadBlobFunc = init.HeadBlobFunc
+	t.DeleteBlobFunc = init.DeleteBlobFunc
 	t.PutBlobFunc = init.PutBlobFunc
 	t.MultipartBlobAddFunc = init.MultipartBlobAddFunc
 	t.MultipartBlobCopyFunc = init.MultipartBlobCopyFunc
@@ -109,6 +111,9 @@ func (s *TestBackend) ListBlobs(param *ListBlobsInput) (*ListBlobsOutput, error)
 func (s *TestBackend) DeleteBlob(param *DeleteBlobInput) (*DeleteBlobOutput, error) {
 	s.lock.RLock()
 	defer s.lock.RUnlock()
+	if s.DeleteBlobFunc != nil {
+		return s.DeleteBlobFunc(param)
+	}
 	if s.err != nil {
 		return nil, s.err
 	}
